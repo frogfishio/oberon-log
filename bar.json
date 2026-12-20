@@ -1,0 +1,30 @@
+{
+  "format": "oberon.bar/1",
+  "promises": [
+    { "id": "LINE", "statement": "Writes one line an event, with every control byte and line separator escaped.",
+      "clients": ["self", "demo"], "faults": ["newline"] },
+    { "id": "FIELDS", "statement": "Refuses reserved, repeated, malformed or too many fields, and never shows a redacted value.",
+      "clients": ["self"], "faults": ["quota", "reserved"] },
+    { "id": "KEEP", "statement": "A refused field or event leaves the event as it was.",
+      "clients": ["self"], "faults": ["keep"] },
+    { "id": "FIT", "statement": "Writes the whole line or nothing.",
+      "clients": ["self", "demo"], "faults": ["short"] }
+  ],
+  "clients": [
+    { "id": "self", "package": "tests", "profiles": ["debug", "optimized", "heap-free"] },
+    { "id": "demo", "package": "tests", "main": "examples/Main.ob", "profiles": ["debug", "optimized", "heap-free"] }
+  ],
+  "faults": [
+    { "id": "newline", "file": "src/Log.ob", "client": "self",
+      "old": "ELSIF b = 10 THEN Put(e, 92); Put(e, 110)", "new": "ELSIF b = 10 THEN Put(e, 10)", "caught": {"at": "ASSERT(L.Encode(e, out, used) = L.Ok); ASSERT(used = 145)"} },
+    { "id": "quota", "file": "src/Log.ob", "client": "self",
+      "old": "IF (status = Ok) & (e.count = e.maxFields) THEN status := TooManyFields END", "new": "IF FALSE THEN status := TooManyFields END", "caught": {"at": "ASSERT(L.Bool(e, key, kp, TRUE) = L.TooManyFields)"} },
+    { "id": "reserved", "file": "src/Log.ob", "client": "self",
+      "old": "IF (status = Ok) & Reserved(key, part) THEN status := InvalidKey END;", "new": "", "caught": {"says": "Main.ob:307:"} },
+    { "id": "keep", "file": "src/Log.ob", "client": "self",
+      "old": "Level(tmp, level); Quoted(tmp, name, part);\n    IF tmp.failed THEN status := TooLarge", "new": "Level(tmp, level); Quoted(tmp, name, part);\n    IF tmp.failed THEN e := tmp; status := TooLarge", "caught": {"says": "Main.ob:125:"} },
+    { "id": "short", "file": "src/Log.ob", "client": "self",
+      "old": "ELSIF (e.used >= LEN(dst)-used) THEN status := NoSpace", "new": "ELSIF (e.used >= LEN(dst)-used) THEN used := 0; status := NoSpace", "caught": {"at": "ASSERT(L.Encode(e, short, used) = L.NoSpace); ASSERT(used = 1)"} }
+  ],
+  "example": { "package": "examples", "main": "examples/Main.ob", "profile": "heap-free" }
+}

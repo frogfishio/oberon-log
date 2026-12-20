@@ -1,0 +1,214 @@
+MODULE Log;
+IMPORT Bytes, UTF8 := Text.UTF8;
+
+CONST
+  Ok* = 0; InvalidState* = 1; InvalidRange* = 2; InvalidKey* = 3; Duplicate* = 4;
+  TooManyFields* = 5; TooLarge* = 6; NoSpace* = 7; BadUTF8* = 8;
+  Debug* = 0; Info* = 1; Warn* = 2; Error* = 3; Off* = 4;
+  MaxBytes* = 4096; MaxFields* = 32; MaxKey* = 32;
+
+TYPE
+  Event* = RECORD
+    data: ARRAY MaxBytes OF BYTE; starts, lengths: ARRAY MaxFields OF INTEGER;
+    used, count, maxBytes, maxFields: INTEGER;
+    active, failed, hasTime: BOOLEAN
+  END;
+
+PROCEDURE Enabled*(threshold, level: INTEGER): BOOLEAN;
+RETURN (threshold >= Debug) & (threshold <= Off) & (level >= Debug) & (level <= Error) & (level >= threshold)
+END Enabled;
+
+PROCEDURE Put(VAR e: Event; b: BYTE);
+BEGIN
+  IF e.used < e.maxBytes-1 THEN e.data[e.used] := b; INC(e.used) ELSE e.failed := TRUE END
+END Put;
+
+PROCEDURE Level(VAR e: Event; level: INTEGER);
+BEGIN
+  Put(e, 108); Put(e, 101); Put(e, 118); Put(e, 101); Put(e, 108); Put(e, 61);
+  CASE level OF
+    0: Put(e, 100); Put(e, 101); Put(e, 98); Put(e, 117); Put(e, 103)
+  | 1: Put(e, 105); Put(e, 110); Put(e, 102); Put(e, 111)
+  | 2: Put(e, 119); Put(e, 97); Put(e, 114); Put(e, 110)
+  | 3: Put(e, 101); Put(e, 114); Put(e, 114); Put(e, 111); Put(e, 114)
+  END;
+  Put(e, 32); Put(e, 101); Put(e, 118); Put(e, 101); Put(e, 110); Put(e, 116); Put(e, 61)
+END Level;
+
+PROCEDURE Hex(n: INTEGER): BYTE;
+VAR b: BYTE;
+BEGIN IF n < 10 THEN b := 48+n ELSE b := 87+n END RETURN b END Hex;
+
+PROCEDURE Quoted(VAR e: Event; src: ARRAY OF BYTE; part: Bytes.Range);
+VAR i, b, next: INTEGER;
+BEGIN
+  Put(e, 34); i := 0;
+  WHILE i < part.count DO
+    b := src[part.start+i];
+    IF (b = 194) & (part.count-i >= 2) & (src[part.start+i+1] >= 128) & (src[part.start+i+1] <= 159) THEN
+      next := src[part.start+i+1];
+      Put(e, 92); Put(e, 117); Put(e, 48); Put(e, 48); Put(e, Hex(next DIV 16)); Put(e, Hex(next MOD 16)); INC(i, 2)
+    ELSIF (b = 226) & (part.count-i >= 3) & (src[part.start+i+1] = 128) &
+          ((src[part.start+i+2] = 168) OR (src[part.start+i+2] = 169)) THEN
+      next := src[part.start+i+2];
+      Put(e, 92); Put(e, 117); Put(e, 50); Put(e, 48); Put(e, 50); Put(e, Hex(next MOD 16)); INC(i, 3)
+    ELSE
+      IF (b = 34) OR (b = 92) THEN Put(e, 92); Put(e, b)
+      ELSIF b = 10 THEN Put(e, 92); Put(e, 110)
+      ELSIF b = 13 THEN Put(e, 92); Put(e, 114)
+      ELSIF b = 9 THEN Put(e, 92); Put(e, 116)
+      ELSIF (b < 32) OR (b = 127) THEN
+        Put(e, 92); Put(e, 117); Put(e, 48); Put(e, 48); Put(e, Hex(b DIV 16)); Put(e, Hex(b MOD 16))
+      ELSE Put(e, b) END;
+      INC(i)
+    END
+  END;
+  Put(e, 34)
+END Quoted;
+
+PROCEDURE Begin*(VAR e: Event; level: INTEGER; name: ARRAY OF BYTE; part: Bytes.Range;
+                 maxFields, maxBytes: INTEGER): INTEGER;
+VAR tmp: Event; status, at: INTEGER;
+BEGIN
+  IF (level < Debug) OR (level > Error) OR (maxFields < 0) OR (maxFields > MaxFields) OR
+     (maxBytes < 1) OR (maxBytes > MaxBytes) OR ~Bytes.ValidRange(LEN(name), part.start, part.count) THEN status := InvalidRange
+  ELSIF UTF8.Validate(name, part, at) # UTF8.Ok THEN status := BadUTF8
+  ELSE
+    tmp.maxFields := maxFields; tmp.maxBytes := maxBytes; tmp.active := TRUE;
+    Level(tmp, level); Quoted(tmp, name, part);
+    IF tmp.failed THEN status := TooLarge ELSE e := tmp; status := Ok END
+  END
+RETURN status END Begin;
+
+PROCEDURE Reserved(key: ARRAY OF BYTE; part: Bytes.Range): BOOLEAN;
+VAR yes: BOOLEAN;
+BEGIN
+  yes := FALSE;
+  IF part.count = 5 THEN
+    yes := ((key[part.start] = 108) & (key[part.start+1] = 101) & (key[part.start+2] = 118) & (key[part.start+3] = 101) & (key[part.start+4] = 108)) OR
+           ((key[part.start] = 101) & (key[part.start+1] = 118) & (key[part.start+2] = 101) & (key[part.start+3] = 110) & (key[part.start+4] = 116))
+  ELSIF part.count = 7 THEN
+    yes := (key[part.start] = 117) & (key[part.start+1] = 110) & (key[part.start+2] = 105) &
+           (key[part.start+3] = 120) & (key[part.start+4] = 95) & (key[part.start+5] = 110) & (key[part.start+6] = 115)
+  END
+RETURN yes END Reserved;
+
+PROCEDURE StartField(VAR e: Event; key: ARRAY OF BYTE; part: Bytes.Range): INTEGER;
+VAR i, j, b, status, start: INTEGER; same: BOOLEAN;
+BEGIN
+  IF ~e.active THEN status := InvalidState
+  ELSIF ~Bytes.ValidRange(LEN(key), part.start, part.count) THEN status := InvalidRange
+  ELSIF (part.count = 0) OR (part.count > MaxKey) THEN status := InvalidKey
+  ELSE
+    status := Ok; i := 0;
+    WHILE (i < part.count) & (status = Ok) DO
+      b := key[part.start+i];
+      IF ~(((b >= 65) & (b <= 90)) OR ((b >= 97) & (b <= 122)) OR (b = 95) OR
+           ((i > 0) & (((b >= 48) & (b <= 57)) OR (b = 45) OR (b = 46)))) THEN status := InvalidKey END;
+      INC(i)
+    END;
+    IF (status = Ok) & Reserved(key, part) THEN status := InvalidKey END;
+    i := 0;
+    WHILE (i < e.count) & (status = Ok) DO
+      same := e.lengths[i] = part.count; j := 0;
+      WHILE same & (j < part.count) DO same := e.data[e.starts[i]+j] = key[part.start+j]; INC(j) END;
+      IF same THEN status := Duplicate END; INC(i)
+    END;
+    IF (status = Ok) & (e.count = e.maxFields) THEN status := TooManyFields END;
+    IF status = Ok THEN
+      Put(e, 32); start := e.used;
+      FOR i := 0 TO part.count-1 DO Put(e, key[part.start+i]) END;
+      Put(e, 61);
+      IF e.failed THEN status := TooLarge
+      ELSE e.starts[e.count] := start; e.lengths[e.count] := part.count; INC(e.count) END
+    END
+  END
+RETURN status END StartField;
+
+PROCEDURE Number(VAR e: Event; value: INTEGER);
+VAR digits: ARRAY 20 OF BYTE; n, i: INTEGER;
+BEGIN
+  IF value = (-9223372036854775807-1) THEN
+    Put(e, 45); Put(e, 57); Put(e, 50); Put(e, 50); Put(e, 51); Put(e, 51); Put(e, 55);
+    Put(e, 50); Put(e, 48); Put(e, 51); Put(e, 54); Put(e, 56); Put(e, 53); Put(e, 52);
+    Put(e, 55); Put(e, 55); Put(e, 53); Put(e, 56); Put(e, 48); Put(e, 56)
+  ELSE
+    IF value < 0 THEN Put(e, 45); value := -value END;
+    n := 0;
+    REPEAT digits[n] := 48 + value MOD 10; INC(n); value := value DIV 10 UNTIL value = 0;
+    WHILE n > 0 DO DEC(n); Put(e, digits[n]) END
+  END
+END Number;
+
+PROCEDURE Int*(VAR e: Event; key: ARRAY OF BYTE; part: Bytes.Range; value: INTEGER): INTEGER;
+VAR tmp: Event; status: INTEGER;
+BEGIN
+  tmp := e; status := StartField(tmp, key, part);
+  IF status = Ok THEN
+    Number(tmp, value);
+    IF tmp.failed THEN status := TooLarge ELSE e := tmp END
+  END
+RETURN status END Int;
+
+PROCEDURE Bool*(VAR e: Event; key: ARRAY OF BYTE; part: Bytes.Range; value: BOOLEAN): INTEGER;
+VAR tmp: Event; status: INTEGER;
+BEGIN
+  tmp := e; status := StartField(tmp, key, part);
+  IF status = Ok THEN
+    IF value THEN Put(tmp, 116); Put(tmp, 114); Put(tmp, 117); Put(tmp, 101)
+    ELSE Put(tmp, 102); Put(tmp, 97); Put(tmp, 108); Put(tmp, 115); Put(tmp, 101) END;
+    IF tmp.failed THEN status := TooLarge ELSE e := tmp END
+  END
+RETURN status END Bool;
+
+PROCEDURE Text*(VAR e: Event; key: ARRAY OF BYTE; keyPart: Bytes.Range;
+                value: ARRAY OF BYTE; valuePart: Bytes.Range): INTEGER;
+VAR tmp: Event; status, at: INTEGER;
+BEGIN
+  tmp := e; status := StartField(tmp, key, keyPart);
+  IF status = Ok THEN
+    IF ~Bytes.ValidRange(LEN(value), valuePart.start, valuePart.count) THEN status := InvalidRange
+    ELSIF UTF8.Validate(value, valuePart, at) # UTF8.Ok THEN status := BadUTF8
+    ELSE
+      Quoted(tmp, value, valuePart);
+      IF tmp.failed THEN status := TooLarge ELSE e := tmp END
+    END
+  END
+RETURN status END Text;
+
+PROCEDURE Redacted*(VAR e: Event; key: ARRAY OF BYTE; part: Bytes.Range): INTEGER;
+VAR tmp: Event; status: INTEGER;
+BEGIN
+  tmp := e; status := StartField(tmp, key, part);
+  IF status = Ok THEN
+    Put(tmp, 34); Put(tmp, 91); Put(tmp, 82); Put(tmp, 69); Put(tmp, 68); Put(tmp, 65);
+    Put(tmp, 67); Put(tmp, 84); Put(tmp, 69); Put(tmp, 68); Put(tmp, 93); Put(tmp, 34);
+    IF tmp.failed THEN status := TooLarge ELSE e := tmp END
+  END
+RETURN status END Redacted;
+
+PROCEDURE At*(VAR e: Event; unixNanos: INTEGER): INTEGER;
+VAR tmp: Event; status: INTEGER;
+BEGIN
+  tmp := e;
+  IF ~tmp.active THEN status := InvalidState
+  ELSIF tmp.hasTime THEN status := Duplicate
+  ELSE
+    Put(tmp, 32); Put(tmp, 117); Put(tmp, 110); Put(tmp, 105); Put(tmp, 120); Put(tmp, 95); Put(tmp, 110); Put(tmp, 115); Put(tmp, 61);
+    Number(tmp, unixNanos);
+    IF tmp.failed THEN status := TooLarge ELSE tmp.hasTime := TRUE; e := tmp; status := Ok END
+  END
+RETURN status END At;
+
+PROCEDURE Encode*(e: Event; VAR dst: ARRAY OF BYTE; VAR used: INTEGER): INTEGER;
+VAR i, status: INTEGER;
+BEGIN
+  IF ~e.active THEN status := InvalidState
+  ELSIF (used < 0) OR (used > LEN(dst)) THEN status := InvalidRange
+  ELSIF (e.used >= LEN(dst)-used) THEN status := NoSpace
+  ELSE
+    FOR i := 0 TO e.used-1 DO dst[used+i] := e.data[i] END;
+    dst[used+e.used] := 10; INC(used, e.used+1); status := Ok
+  END
+RETURN status END Encode;
+END Log.
