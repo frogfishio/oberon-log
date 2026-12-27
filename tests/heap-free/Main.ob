@@ -1,0 +1,93 @@
+MODULE Main;
+IMPORT L := Log.Fixed, Bytes, IO, B := IO.Buffered;
+
+PROCEDURE All(a: ARRAY OF BYTE; VAR part: Bytes.Range);
+BEGIN part.start := 0; part.count := LEN(a)
+END All;
+
+PROCEDURE Is(line: ARRAY OF BYTE; used: INTEGER; expected: ARRAY OF BYTE);
+VAR i: INTEGER;
+BEGIN ASSERT(used = LEN(expected)); FOR i := 0 TO used - 1 DO ASSERT(line[i] = expected[i]) END
+END Is;
+
+PROCEDURE Golden;
+VAR e: L.Event; line, before: ARRAY 256 OF BYTE; other: ARRAY 255 OF BYTE; tiny: ARRAY 29 OF BYTE; value: ARRAY 7 OF BYTE;
+    part: Bytes.Range; used, i: INTEGER;
+BEGIN
+  used := 9; ASSERT(L.Finish(e, line, used) = L.InvalidState); ASSERT(L.Int(e, line, "a"::bytes, 1) = L.InvalidState);
+  ASSERT(L.At(e, line, 1) = L.InvalidState); ASSERT(used = 9);
+  ASSERT(L.Begin(e, line, L.Info, "request.complete"::bytes) = L.Ok); ASSERT(L.Int(e, line, "status"::bytes, 200) = L.Ok);
+  value := "/health"::bytes; All(value, part); ASSERT(L.Text(e, line, "path"::bytes, value, part) = L.Ok);
+  (* A refusal leaves the line as it was. *)
+  FOR i := 0 TO 255 DO line[i] := line[i] MOD 128 END; before := line;
+  ASSERT(L.Int(e, line, "status"::bytes, 1) = L.Duplicate); ASSERT(L.Bool(e, line, "path"::bytes, TRUE) = L.Duplicate);
+  ASSERT(L.Redacted(e, line, "level"::bytes) = L.InvalidKey); ASSERT(L.Redacted(e, line, "event"::bytes) = L.InvalidKey);
+  ASSERT(L.Redacted(e, line, "unix_ns"::bytes) = L.InvalidKey); ASSERT(L.Redacted(e, line, "cut"::bytes) = L.InvalidKey);
+  ASSERT(L.Int(e, line, "a b"::bytes, 1) = L.InvalidKey); ASSERT(L.Int(e, line, "1a"::bytes, 1) = L.InvalidKey);
+  ASSERT(L.Int(e, line, ""::bytes, 1) = L.InvalidKey); ASSERT(L.Int(e, other, "a"::bytes, 1) = L.InvalidState);
+  value[6] := 192; ASSERT(L.Text(e, line, "a"::bytes, value, part) = L.BadUTF8);
+  part.count := 8; ASSERT(L.Text(e, line, "a"::bytes, value, part) = L.InvalidRange);
+  ASSERT(L.Begin(e, line, L.Off, "x"::bytes) = L.InvalidRange); ASSERT(L.Begin(e, line, -1, "x"::bytes) = L.InvalidRange);
+  ASSERT(L.Begin(e, tiny, L.Info, "x"::bytes) = L.NoSpace);
+  ASSERT(L.Begin(e, line, L.Info, value) = L.BadUTF8); FOR i := 0 TO 255 DO ASSERT(line[i] = before[i]) END;
+  ASSERT(L.Finish(e, other, used) = L.InvalidState); ASSERT(used = 9); ASSERT(L.Finish(e, line, used) = L.Ok);
+  Is(line, used, "level=info event=\"request.complete\" status=200 path=\"/health\"\n"::bytes); ASSERT(~L.WasCut(e));
+  ASSERT(L.Finish(e, line, used) = L.InvalidState); ASSERT(L.Int(e, line, "a"::bytes, 1) = L.InvalidState);
+
+  (* A key inside a text or as the beginning of a longer key is not that key. *)
+  ASSERT(L.Begin(e, line, L.Debug, " a=1 b=\"2\" "::bytes) = L.Ok); ASSERT(L.At(e, line, -1) = L.Ok); ASSERT(L.At(e, line, -1) = L.Duplicate);
+  ASSERT(L.Int(e, line, "a"::bytes, -9223372036854775807 - 1) = L.Ok); ASSERT(L.Int(e, line, "b"::bytes, 9223372036854775807) = L.Ok);
+  ASSERT(L.Bool(e, line, "b.c"::bytes, TRUE) = L.Ok); ASSERT(L.Bool(e, line, "b.c-1"::bytes, FALSE) = L.Ok);
+  ASSERT(L.Redacted(e, line, "_x"::bytes) = L.Ok); ASSERT(L.Int(e, line, "x"::bytes, 0) = L.Ok); ASSERT(L.Int(e, line, "_x"::bytes, 0) = L.Duplicate);
+  value := " z=1 \"q"::bytes; All(value, part); ASSERT(L.Text(e, line, "t"::bytes, value, part) = L.Ok); ASSERT(L.Int(e, line, "z"::bytes, 3) = L.Ok);
+  ASSERT(L.Finish(e, line, used) = L.Ok);
+  Is(line, used, "level=debug event=\" a=1 b=\\\"2\\\" \" unix_ns=-1 a=-9223372036854775808 b=9223372036854775807 b.c=true b.c-1=false _x=\"[REDACTED]\" x=0 t=\" z=1 \\\"q\" z=3\n"::bytes)
+END Golden;
+
+(* level=info event="go" n=12 t="a\"é\u202890" and the line feed are 45 bytes. *)
+PROCEDURE Fill(VAR line: ARRAY OF BYTE; VAR used: INTEGER; cut: BOOLEAN);
+VAR e: L.Event; part: Bytes.Range; text: ARRAY 9 OF BYTE;
+BEGIN
+  text := "a\"é\u{2028}90"::bytes; All(text, part); used := 0;
+  ASSERT(L.Begin(e, line, L.Info, "go"::bytes) = L.Ok); ASSERT(L.Int(e, line, "n"::bytes, 12) = L.Ok);
+  ASSERT(L.Text(e, line, "t"::bytes, text, part) = L.Ok); ASSERT(L.WasCut(e) = cut);
+  IF cut THEN ASSERT(L.Bool(e, line, "z"::bytes, TRUE) = L.Ok) END; ASSERT(L.Finish(e, line, used) = L.Ok)
+END Fill;
+
+PROCEDURE Sizes;
+VAR a30: ARRAY 30 OF BYTE; a31: ARRAY 31 OF BYTE; a35: ARRAY 35 OF BYTE; a36: ARRAY 36 OF BYTE; a41: ARRAY 41 OF BYTE; a42: ARRAY 42 OF BYTE;
+    a43: ARRAY 43 OF BYTE; a44: ARRAY 44 OF BYTE; a45: ARRAY 45 OF BYTE; a99: ARRAY 99 OF BYTE; used: INTEGER; e: L.Event;
+BEGIN
+  Fill(a30, used, TRUE); Is(a30, used, "level=info event=\"g\" cut=true\n"::bytes);
+  Fill(a31, used, TRUE); Is(a31, used, "level=info event=\"go\" cut=true\n"::bytes);
+  Fill(a35, used, TRUE); Is(a35, used, "level=info event=\"go\" cut=true\n"::bytes);
+  Fill(a36, used, TRUE); Is(a36, used, "level=info event=\"go\" n=12 cut=true\n"::bytes);
+  Fill(a41, used, TRUE); Is(a41, used, "level=info event=\"go\" n=12 cut=true\n"::bytes);
+  Fill(a42, used, TRUE); Is(a42, used, "level=info event=\"go\" n=12 t=\"a\" cut=true\n"::bytes);
+  Fill(a43, used, TRUE); Is(a43, used, "level=info event=\"go\" n=12 t=\"a\" cut=true\n"::bytes);
+  Fill(a44, used, TRUE); Is(a44, used, "level=info event=\"go\" n=12 t=\"a\\\"\" cut=true\n"::bytes);
+  Fill(a45, used, FALSE); Is(a45, used, "level=info event=\"go\" n=12 t=\"a\\\"é\\u202890\"\n"::bytes);
+  Fill(a99, used, FALSE); Is(a99, used, "level=info event=\"go\" n=12 t=\"a\\\"é\\u202890\"\n"::bytes);
+  ASSERT(L.Begin(e, a30, L.Error, "é"::bytes) = L.Ok); ASSERT(~L.WasCut(e)); ASSERT(L.Int(e, a30, "number"::bytes, 1) = L.Ok); ASSERT(L.WasCut(e));
+  ASSERT(L.Finish(e, a30, used) = L.Ok); Is(a30, used, "level=error event=\"\" cut=true\n"::bytes)
+END Sizes;
+
+(* A one-byte queue blocks until the previous byte is consumed. *)
+PROCEDURE Queue;
+VAR e: L.Event; q: B.Buffer; line, collected: ARRAY 64 OF BYTE; storage: ARRAY 1 OF BYTE; used, n, i: INTEGER;
+BEGIN
+  ASSERT(L.Begin(e, line, L.Warn, "slow"::bytes) = L.Ok); ASSERT(L.Finish(e, line, used) = L.Ok); B.Init(q, storage);
+  FOR i := 0 TO used - 1 DO
+    ASSERT((B.WriteSome(q, storage, line, i, 1, n) = IO.Ok) & (n = 1)); ASSERT((B.WriteSome(q, storage, line, i, 1, n) = IO.WouldBlock) & (n = 0));
+    ASSERT((B.ReadSome(q, storage, collected, i, 1, n) = IO.Ok) & (n = 1))
+  END;
+  ASSERT(B.Pending(q) = 0); Is(collected, used, "level=warn event=\"slow\"\n"::bytes)
+END Queue;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  ASSERT(L.Enabled(L.Info, L.Info) & L.Enabled(L.Info, L.Error)); ASSERT(~L.Enabled(L.Info, L.Debug) & ~L.Enabled(L.Off, L.Error));
+  ASSERT(~L.Enabled(L.Debug, L.Off) & ~L.Enabled(0, 0)); ASSERT(L.Enabled(0, L.Debug) & L.Enabled(-1, L.Debug) & L.Enabled(L.Off + 1, L.Debug));
+  Golden; Sizes; Queue
+RETURN 0 END main;
+END Main.

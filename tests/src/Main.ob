@@ -1,0 +1,183 @@
+MODULE Main;
+IMPORT L := Log, F := Log.Fixed, T := Text, Bytes, M := Bytes.Managed, U := Text.UTF8;
+
+PROCEDURE Golden;
+VAR e, copy: L.Event; line: STRING;
+BEGIN
+  ASSERT(L.Line(e) = ""); ASSERT(L.Int(e, "a", 1) = L.InvalidState); ASSERT(L.At(e, 1) = L.InvalidState);
+  line := "x"; ASSERT(L.Within(e, 100, line) = L.InvalidState); ASSERT(line = "x");
+  ASSERT(L.Begin(e, L.Info, "request.complete") = L.Ok); ASSERT(L.Int(e, "status", 200) = L.Ok); copy := e;
+  ASSERT(L.Text(e, "path", "/health") = L.Ok);
+  ASSERT(L.Line(e) = "level=info event=\"request.complete\" status=200 path=\"/health\"\n");
+  ASSERT(L.Bool(copy, "path", FALSE) = L.Ok); ASSERT(L.Line(copy) = "level=info event=\"request.complete\" status=200 path=false\n");
+  (* A refusal leaves the event as it was. *)
+  ASSERT(L.Int(e, "status", 1) = L.Duplicate); ASSERT(L.Bool(e, "path", TRUE) = L.Duplicate); ASSERT(L.Redacted(e, "level") = L.InvalidKey);
+  ASSERT(L.Redacted(e, "event") = L.InvalidKey); ASSERT(L.Redacted(e, "unix_ns") = L.InvalidKey); ASSERT(L.Redacted(e, "cut") = L.InvalidKey);
+  ASSERT(L.Int(e, "a b", 1) = L.InvalidKey); ASSERT(L.Int(e, "1a", 1) = L.InvalidKey); ASSERT(L.Int(e, "", 1) = L.InvalidKey);
+  ASSERT(L.Int(e, "é", 1) = L.InvalidKey);
+  ASSERT(L.Begin(e, L.Off, "x") = L.InvalidRange); ASSERT(L.Begin(e, -1, "x") = L.InvalidRange);
+  ASSERT(L.Within(e, 29, line) = L.NoSpace); ASSERT(line = "x");
+  ASSERT(L.Line(e) = "level=info event=\"request.complete\" status=200 path=\"/health\"\n");
+
+  ASSERT(L.Begin(e, L.Debug, " a=1 b=\"2\" ") = L.Ok); ASSERT(L.At(e, -1) = L.Ok); ASSERT(L.At(e, -1) = L.Duplicate);
+  ASSERT(L.Int(e, "a", -9223372036854775807 - 1) = L.Ok); ASSERT(L.Int(e, "b", 9223372036854775807) = L.Ok); ASSERT(L.Bool(e, "b.c", TRUE) = L.Ok);
+  ASSERT(L.Redacted(e, "_x") = L.Ok); ASSERT(L.Int(e, "x", 0) = L.Ok);
+  ASSERT(L.Line(e) = "level=debug event=\" a=1 b=\\\"2\\\" \" unix_ns=-1 a=-9223372036854775808 b=9223372036854775807 b.c=true _x=\"[REDACTED]\" x=0\n");
+  ASSERT(L.Begin(e, L.Warn, "") = L.Ok); ASSERT(L.Text(e, "m", "😀\n\r\t\\\"\u{0}\u{1F}\u{7F}\u{80}\u{9F}\u{A0}\u{2027}\u{2028}\u{2029}\u{202A}") = L.Ok);
+  ASSERT(L.Line(e) = "level=warn event=\"\" m=\"😀\\n\\r\\t\\\\\\\"\\u0000\\u001f\\u007f\\u0080\\u009f\u{A0}\u{2027}\\u2028\\u2029\\u202a\"\n");
+  ASSERT(L.Begin(e, L.Error, "x") = L.Ok); ASSERT(L.Line(e) = "level=error event=\"x\"\n");
+  ASSERT(L.Enabled(L.Info, L.Error) & ~L.Enabled(L.Off, L.Error)); ASSERT(L.Enabled(0, L.Debug) & L.Enabled(L.Debug, L.Debug) & ~L.Enabled(L.Info, L.Debug))
+END Golden;
+
+(* level=info event="go" n=12 t="a\"é\u202890" and the line feed are 45 bytes. *)
+PROCEDURE Sizes;
+VAR e: L.Event; size: INTEGER; line, expected: STRING;
+BEGIN
+  ASSERT(L.Begin(e, L.Info, "go") = L.Ok); ASSERT(L.Int(e, "n", 12) = L.Ok); ASSERT(L.Text(e, "t", "a\"é\u{2028}90") = L.Ok);
+  FOR size := 30 TO 60 DO
+    IF size = 30 THEN expected := "level=info event=\"g\" cut=true\n"
+    ELSIF size <= 35 THEN expected := "level=info event=\"go\" cut=true\n"
+    ELSIF size <= 41 THEN expected := "level=info event=\"go\" n=12 cut=true\n"
+    ELSIF size <= 43 THEN expected := "level=info event=\"go\" n=12 t=\"a\" cut=true\n"
+    ELSIF size = 44 THEN expected := "level=info event=\"go\" n=12 t=\"a\\\"\" cut=true\n"
+    ELSE expected := L.Line(e) END;
+    ASSERT(L.Within(e, size, line) = L.Ok); ASSERT(line = expected)
+  END;
+  ASSERT(LEN(T.Encode(line)) = 45)
+END Sizes;
+
+(* Long texts and many fields. *)
+PROCEDURE Long;
+VAR e: L.Event; i: INTEGER; text, line, back: STRING;
+BEGIN
+  ASSERT(T.Repeat("0123456789é\n", 100000, text)); ASSERT(T.Replace(text, "\n", "\\n", back));
+  ASSERT(L.Begin(e, L.Info, text) = L.Ok); ASSERT(L.Text(e, "body", text) = L.Ok);
+  ASSERT(L.Line(e) = "level=info event=\"" + back + "\" body=\"" + back + "\"\n");
+  FOR i := 1 TO 1000 DO ASSERT(L.Int(e, "field" + T.FromInt(i), i) = L.Ok) END;
+  ASSERT(L.Int(e, "field1", 1) = L.Duplicate); ASSERT(L.Int(e, "field1000", 1) = L.Duplicate); line := L.Line(e);
+  ASSERT(T.EndsWith(line, " field999=999 field1000=1000\n"));
+  ASSERT(L.Within(e, LEN(T.Encode(line)), back) = L.Ok); ASSERT(back = line);
+  ASSERT(L.Within(e, LEN(T.Encode(line)) - 1, back) = L.Ok); ASSERT(T.EndsWith(back, " field999=999 cut=true\n"))
+END Long;
+
+(* The same event in both modules, cut at the size of the array: the first three thousand characters and those around the separators. *)
+PROCEDURE Both(VAR a: ARRAY OF BYTE);
+VAR e: L.Event; f: F.Event; text, line: STRING; raw: ARRAY 20000 OF BYTE; data: BYTES; part: Bytes.Range; i, used, at: INTEGER;
+BEGIN
+  used := 0; FOR i := 0 TO 2999 DO ASSERT(U.Encode(raw, used, i) = U.Ok) END; FOR i := 8190 TO 8240 DO ASSERT(U.Encode(raw, used, i) = U.Ok) END;
+  FOR i := 65534 TO 65537 DO ASSERT(U.Encode(raw, used, i) = U.Ok) END;
+  part.count := used; ASSERT(M.FreezeRange(raw, used, part, data) = M.Ok); ASSERT(T.Decode(data, text, at) = 0);
+  ASSERT(L.Begin(e, L.Warn, "both") = L.Ok); ASSERT(F.Begin(f, a, F.Warn, "both"::bytes) = F.Ok);
+  ASSERT(L.At(e, -77) = L.Ok); ASSERT(F.At(f, a, -77) = F.Ok); ASSERT(L.Text(e, "all", text) = L.Ok); ASSERT(F.Text(f, a, "all"::bytes, raw, part) = F.Ok);
+  ASSERT(L.Bool(e, "yes", TRUE) = L.Ok); ASSERT(F.Bool(f, a, "yes"::bytes, TRUE) = F.Ok);
+  ASSERT(L.Within(e, LEN(a), line) = L.Ok); ASSERT(F.Finish(f, a, used) = F.Ok); ASSERT(used <= LEN(a));
+  part.count := used; ASSERT(M.FreezeRange(a, LEN(a), part, data) = M.Ok); ASSERT(data = T.Encode(line));
+  FOR i := 0 TO used - 2 DO ASSERT((a[i] >= 32) & (a[i] # 127)) END; ASSERT(a[used - 1] = 10)
+END Both;
+
+(* A character that has to be escaped, one next to it, or any small one *)
+PROCEDURE Pick(which, other: INTEGER): INTEGER;
+VAR c: INTEGER;
+BEGIN
+  CASE which OF 0: c := 34 | 1: c := 92 | 2: c := 10 | 3: c := 61CH | 4: c := 200DH + other MOD 3 | 5: c := 2027H + other MOD 9 | 6: c := 2065H + other MOD 6
+  | 7: c := 0FEFEH + other MOD 3 | 8: c := 32 | 9: c := 10000H + other | 10: c := 0E01H + other | 11 .. 17: c := other END
+RETURN c END Pick;
+
+(* What the threshold of an event does, and which calls are the same with and without *)
+PROCEDURE Off;
+VAR e: L.Event; f: F.Event; raw: ARRAY 40 OF BYTE; line: STRING; used: INTEGER;
+BEGIN
+  e.threshold := L.Warn; ASSERT(L.Begin(e, L.Info, "a") = L.Ok); ASSERT(L.Int(e, "n", 1) = L.Ok); ASSERT(L.Int(e, "n", 1) = L.Duplicate); ASSERT(L.Line(e) = "");
+  line := "x"; ASSERT(L.Within(e, 29, line) = L.NoSpace); ASSERT(line = "x"); ASSERT(L.Within(e, 30, line) = L.Ok); ASSERT(line = "");
+  ASSERT(L.Begin(e, L.Off, "a") = L.InvalidRange); ASSERT(L.Int(e, "n", 1) = L.Duplicate);
+  ASSERT(L.Begin(e, L.Warn, "b") = L.Ok); ASSERT(L.Line(e) = "level=warn event=\"b\"\n");
+  e.threshold := L.Off; ASSERT(L.Int(e, "n", 1) = L.Ok); ASSERT(L.Line(e) = "level=warn event=\"b\" n=1\n");     (* Begin has decided *)
+  e.threshold := -3; ASSERT(L.Begin(e, L.Debug, "c") = L.Ok); ASSERT(L.Line(e) = "level=debug event=\"c\"\n");
+  (* The one difference: if the event is on, the line is cut and has forgotten the key. *)
+  ASSERT(F.Begin(f, raw, F.Info, "a long name for this array"::bytes) = F.Ok); ASSERT(F.WasCut(f)); ASSERT(F.Int(f, raw, "n"::bytes, 1) = F.Ok); ASSERT(F.Int(f, raw, "n"::bytes, 1) = F.Ok);
+  f.threshold := F.Error; ASSERT(F.Begin(f, raw, F.Info, "a long name for this array"::bytes) = F.Ok); ASSERT(F.Int(f, raw, "n"::bytes, 1) = F.Ok);
+  ASSERT(F.Int(f, raw, "n"::bytes, 1) = F.Duplicate); ASSERT(F.Finish(f, raw, used) = F.Ok); ASSERT(used = 0); ASSERT(F.Finish(f, raw, used) = F.InvalidState);
+  ASSERT(F.Begin(f, raw, F.Error, "b"::bytes) = F.Ok); ASSERT(F.Finish(f, raw, used) = F.Ok); ASSERT(used = 22)
+END Off;
+
+(* Characters that change the direction of writing or cannot be seen, with their neighbours *)
+PROCEDURE Hidden;
+VAR e: L.Event; f: F.Event; line: ARRAY 200 OF BYTE; used, i: INTEGER; text: STRING;
+BEGIN
+  text := "level=info event=\"\u{61B}\\u061c\u{61D}\u{200D}\\u200e\\u200f\u{2010}\u{2027}\\u202e\u{202F}\u{2065}\\u2066\\u2069\u{206A}\u{FEFE}\\ufeff\u{FF00}\"\n";
+  ASSERT(L.Begin(e, L.Info, "\u{61B}\u{61C}\u{61D}\u{200D}\u{200E}\u{200F}\u{2010}\u{2027}\u{202E}\u{202F}\u{2065}\u{2066}\u{2069}\u{206A}\u{FEFE}\u{FEFF}\u{FF00}") = L.Ok);
+  ASSERT(L.Line(e) = text);
+  ASSERT(F.Begin(f, line, F.Info, "\u{61B}\u{61C}\u{61D}\u{200D}\u{200E}\u{200F}\u{2010}\u{2027}\u{202E}\u{202F}\u{2065}\u{2066}\u{2069}\u{206A}\u{FEFE}\u{FEFF}\u{FF00}"::bytes) = F.Ok);
+  ASSERT(F.Finish(f, line, used) = F.Ok); ASSERT(used = LEN(T.Encode(text))); FOR i := 0 TO used - 1 DO ASSERT(line[i] = T.Encode(text)[i]) END
+END Hidden;
+
+(* Random events, with mistakes in them, in four ways: as text, in an array, and each of them switched off by the threshold. All give the
+   same statuses. Those that are on give the same line, those that are off give none. *)
+PROCEDURE Random(VAR a: ARRAY OF BYTE; seed: INTEGER);
+VAR e, quiet: L.Event; f, still: F.Event; b: ARRAY 4000 OF BYTE; round, step, level, status, used, lines, refused: INTEGER; line: STRING; data: BYTES; part: Bytes.Range;
+
+  PROCEDURE Next(n: INTEGER): INTEGER;
+  BEGIN seed := (seed * 1103515245 + 12345) MOD 2147483648 RETURN seed DIV 65536 MOD n END Next;
+
+  PROCEDURE Same(status, wanted: INTEGER);
+  BEGIN ASSERT(status = wanted)     (* on or off, text or array *)
+  END Same;
+
+  PROCEDURE Field(key: STRING; raw: ARRAY OF BYTE);
+  VAR kind, value, wanted, i, n: INTEGER; text: STRING; bytes: ARRAY 64 OF BYTE; all: Bytes.Range;
+  BEGIN
+    kind := Next(5); value := Next(30000) - 9;
+    CASE kind OF
+      0: wanted := L.Int(e, key, value); status := L.Int(quiet, key, value); Same(status, wanted);
+         status := F.Int(f, a, raw, value); Same(status, wanted); status := F.Int(still, b, raw, value)
+    | 1: wanted := L.Bool(e, key, value < 5000); status := L.Bool(quiet, key, value < 5000); Same(status, wanted);
+         status := F.Bool(f, a, raw, value < 5000); Same(status, wanted); status := F.Bool(still, b, raw, value < 5000)
+    | 2: wanted := L.Redacted(e, key); status := L.Redacted(quiet, key); Same(status, wanted);
+         status := F.Redacted(f, a, raw); Same(status, wanted); status := F.Redacted(still, b, raw)
+    | 3: wanted := L.At(e, value); status := L.At(quiet, value); Same(status, wanted);
+         status := F.At(f, a, value); Same(status, wanted); status := F.At(still, b, value)
+    | 4: n := 0; all.start := 0; all.count := Next(13);
+         FOR i := 1 TO all.count DO ASSERT(U.Encode(bytes, n, Pick(Next(18), Next(200))) = U.Ok) END; all.count := n;
+         ASSERT(M.FreezeRange(bytes, 64, all, data) = M.Ok); ASSERT(T.Decode(data, text, i) = 0);
+         wanted := L.Text(e, key, text); status := L.Text(quiet, key, text); Same(status, wanted);
+         status := F.Text(f, a, raw, bytes, all); Same(status, wanted); status := F.Text(still, b, raw, bytes, all)
+    END;
+    Same(status, wanted); IF wanted # L.Ok THEN INC(refused) END
+  END Field;
+
+BEGIN
+  lines := 0; refused := 0; quiet.threshold := L.Off; still.threshold := F.Off;
+  FOR round := 0 TO 2999 DO
+    IF round > 0 THEN                                         (* in round 0 nothing has begun *)
+      level := L.Debug + Next(4); ASSERT(L.Begin(e, level, "round " + T.FromInt(round MOD 2)) = L.Ok); ASSERT(L.Begin(quiet, level, "round") = L.Ok);
+      IF round MOD 2 = 0 THEN ASSERT(F.Begin(f, a, level, "round 0"::bytes) = F.Ok) ELSE ASSERT(F.Begin(f, a, level, "round 1"::bytes) = F.Ok) END;
+      ASSERT(F.Begin(still, b, level, "round"::bytes) = F.Ok)
+    END;
+    FOR step := 1 TO Next(8) DO
+      CASE Next(12) OF
+        0: Field("a", "a"::bytes) | 1: Field("ab", "ab"::bytes) | 2: Field("b", "b"::bytes) | 3: Field("status.code", "status.code"::bytes)
+      | 4: Field("a-b", "a-b"::bytes) | 5: Field("_9", "_9"::bytes) | 6: Field("level", "level"::bytes) | 7: Field("cut", "cut"::bytes)
+      | 8: Field("", ""::bytes) | 9: Field("9a", "9a"::bytes) | 10: Field("é", "é"::bytes) | 11: Field("a=b", "a=b"::bytes)
+      END
+    END;
+    (* refused, and nothing is lost *)
+    level := L.Debug - 1 + 5 * Next(2); ASSERT((L.Begin(e, level, "x") = L.InvalidRange) & (L.Begin(quiet, level, "x") = L.InvalidRange));
+    ASSERT((F.Begin(f, a, level, "x"::bytes) = F.InvalidRange) & (F.Begin(still, b, level, "x"::bytes) = F.InvalidRange));
+    ASSERT(L.Line(quiet) = ""); line := "x"; status := L.Within(quiet, LEN(a), line);
+    IF round > 0 THEN
+      ASSERT((status = L.Ok) & (line = "")); INC(lines); ASSERT(L.Within(e, LEN(a), line) = L.Ok); ASSERT(F.Finish(f, a, used) = F.Ok); ASSERT(~F.WasCut(f));
+      part.start := 0; part.count := used; ASSERT(M.FreezeRange(a, LEN(a), part, data) = M.Ok); ASSERT(T.Encode(line) = data);
+      ASSERT(F.Finish(still, b, used) = F.Ok); ASSERT((used = 0) & ~F.WasCut(still))
+    ELSE ASSERT((status = L.InvalidState) & (line = "x") & (F.Finish(still, b, used) = F.InvalidState)) END
+  END;
+  ASSERT((lines = 2999) & (refused > 3000)); ASSERT((quiet.threshold = L.Off) & (still.threshold = F.Off) & (e.threshold = 0))
+END Random;
+
+PROCEDURE main(): INTEGER;
+VAR a: ARRAY 30 OF BYTE; b: ARRAY 52 OF BYTE; c: ARRAY 97 OF BYTE; d: ARRAY 98 OF BYTE; x: ARRAY 99 OF BYTE; f: ARRAY 100 OF BYTE; g: ARRAY 101 OF BYTE;
+    h: ARRAY 1000 OF BYTE; i: ARRAY 4097 OF BYTE; j: ARRAY 6501 OF BYTE; k: ARRAY 6502 OF BYTE; l: ARRAY 6503 OF BYTE; m: ARRAY 65536 OF BYTE; n: ARRAY 4000 OF BYTE;
+BEGIN
+  Golden; Sizes; Long; Hidden; Random(n, 1); Off;
+  Both(a); Both(b); Both(c); Both(d); Both(x); Both(f); Both(g); Both(h); Both(i); Both(j); Both(k); Both(l); Both(m)
+RETURN 0 END main;
+END Main.

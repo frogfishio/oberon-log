@@ -1,0 +1,14 @@
+[package]
+name = "@oberon/log"
+version = "1.0.0"
+dialect = "oberon/07z"
+encoding = "source/utf8"
+description = "Builds structured log events, each as one line of any length, without writing it anywhere. One module works without a heap."
+keywords = ["oberon", "oberon-07z", "log", "logging", "structured-logging", "logfmt", "heap-free"]
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+files = ["src/**", "README.md", "LIMITS.md", "CHANGELOG.md", "LICENSE"]
+
+[dependencies]
+"@oberon/stdlib" = "^1.0.0"

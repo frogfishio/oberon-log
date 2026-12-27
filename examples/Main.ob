@@ -1,0 +1,16 @@
+MODULE Main;
+IMPORT Log, C := IO.Console, IO;
+
+CONST Threshold = Log.Info;   (* an event below this level is not written *)
+
+PROCEDURE main(): INTEGER;
+VAR e: Log.Event; code: INTEGER;
+BEGIN
+  code := 0; e.threshold := Threshold;
+  ASSERT(Log.Begin(e, Log.Info, "request.complete") = Log.Ok);
+  ASSERT(Log.Int(e, "status", 200) = Log.Ok);
+  ASSERT(Log.Text(e, "path", "/health") = Log.Ok);
+  ASSERT(Log.Redacted(e, "token") = Log.Ok);
+  IF C.Print(Log.Line(e)) # IO.Ok THEN code := 1 END
+RETURN code END main;
+END Main.

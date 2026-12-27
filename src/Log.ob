@@ -1,0 +1,220 @@
+(*! Does your program run for others and you want to know later what it did? This writes lines that a person and a program can read, such as
+    level=info event="request" status=200. For --heap none see Log.Fixed. *)
+(** One event is one line: a level, what happened, and fields.
+
+    Call `Begin`, add the fields with `Int`, `Bool`, `Text` and `Redacted`, and take the text with `Line`. Print or store it yourself; this
+    module writes to no file and reads no clock.
+
+    A line may have any length and any number of fields. Only `Within` cuts, to the size that you ask for, and it marks what it cut. An
+    event is a plain value: a copy goes its own way, and nothing has to be closed. *)
+MODULE Log;
+IMPORT F := Log.Fixed, T := Text;
+
+CONST
+  (** The call did what it says. *)
+  Ok* = F.Ok;
+  (** `Begin` was not called for this event, or failed. *)
+  InvalidState* = F.InvalidState;
+  (** The level is not one of the four. *)
+  InvalidRange* = F.InvalidRange;
+  (** A key is a letter or _, then letters, digits, _, - and dots. level, event, unix_ns and cut are taken. *)
+  InvalidKey* = F.InvalidKey;
+  (** The event has this key, or a time, already. *)
+  Duplicate* = F.Duplicate;
+  (** The size for `Within` is smaller than MinBytes. *)
+  NoSpace* = F.NoSpace;
+  (** Level: details for the author of the program. *)
+  Debug* = F.Debug;
+  (** Level: normal events. *)
+  Info* = F.Info;
+  (** Level: something is odd, but the work goes on. *)
+  Warn* = F.Warn;
+  (** Level: something failed. *)
+  Error* = F.Error;
+  (** A threshold for `Enabled` that lets nothing through. It is not a level of an event. *)
+  Off* = F.Off;
+  (** The smallest size for `Within`. Less would not hold a level and the mark that the rest was cut. *)
+  MinBytes* = F.MinBytes;
+  MarkBytes = 10;   (* " cut=true" and the line feed. LIMITS.md#mark-of-a-cut *)
+
+TYPE
+  (** One line on its way.
+
+      `threshold`: set it before `Begin` if you like. `Begin` then compares the level with it as `Enabled` does, and leaves it in place. An event
+      below it is off: every call checks what it checks otherwise and returns the same status, so that a mistake does not wait for the day
+      when you turn the level on. But nothing is written, and `Line` gives "". It is 0 at first, which lets everything through. *)
+  Event* = RECORD threshold*: INTEGER; line, keys: STRING; begun, off, hasTime: BOOLEAN END;
+
+(** Whether events of this level are wanted: `level` is at least `threshold`. An event with a `threshold` asks by itself; ask here
+    before you collect values that are costly to get, since they are made before the event can decline them.
+
+    A threshold that is no level lets every event through, such as 0 in a variable that nobody has set: a missing line in a log is worse than
+    one too many. FALSE if `level` is not a level of an event. *)
+PROCEDURE Enabled*(threshold, level: INTEGER): BOOLEAN;
+RETURN F.Enabled(threshold, level) END Enabled;
+
+(* Hand over the only reference, so that + can extend the text in place. *)
+PROCEDURE Take(VAR text: STRING): STRING;
+VAR result: STRING;
+BEGIN result := text; text := ""
+RETURN result END Take;
+
+(* What stands in a line for this character, or "" for the character itself. *)
+PROCEDURE Escape(c: INTEGER): STRING;
+VAR s: STRING;
+BEGIN
+  IF c = 34 THEN s := "\\\"" ELSIF c = 92 THEN s := "\\\\"
+  ELSIF c = 10 THEN s := "\\n" ELSIF c = 13 THEN s := "\\r" ELSIF c = 9 THEN s := "\\t"
+  ELSIF (c < 32) OR ((c >= 127) & (c < 160)) OR (c = 61CH) OR ((c >= 200EH) & (c <= 200FH)) OR ((c >= 2028H) & (c <= 202EH)) OR
+        ((c >= 2066H) & (c <= 2069H)) OR (c = 0FEFFH) THEN
+    ASSERT(T.Substr(T.FromIntBase(65536 + c, 16), 1, 4, s)); s := "\\u" + s
+  END
+RETURN s END Escape;
+
+PROCEDURE Quoted(VAR to: STRING; text: STRING);
+VAR i, n, start: INTEGER; special, plain: STRING;
+BEGIN
+  to := Take(to) + "\""; n := LEN(text); start := 0;
+  FOR i := 0 TO n - 1 DO
+    special := Escape(ORD(text[i]));
+    IF special # "" THEN
+      IF i > start THEN ASSERT(T.Substr(text, start, i - start, plain)); to := Take(to) + plain END;
+      to := Take(to) + special; start := i + 1
+    END
+  END;
+  ASSERT(T.Substr(text, start, n - start, plain)); to := Take(to) + (plain + "\"")
+END Quoted;
+
+(** Start a line with its level and what happened. Anything that was in `e` is forgotten; if this fails, `e` is unchanged. Only
+    `threshold` stays: a level below it gives Ok, and an event that is off. *)
+PROCEDURE Begin*(VAR e: Event; level: INTEGER; name: STRING): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF (level < Debug) OR (level > Error) THEN status := InvalidRange
+  ELSE
+    status := Ok; e.off := ~F.Enabled(e.threshold, level); e.begun := TRUE; e.hasTime := FALSE; e.keys := ""; e.line := "";
+    IF ~e.off THEN
+      CASE level OF Debug: e.line := "level=debug" | Info: e.line := "level=info" | Warn: e.line := "level=warn" | Error: e.line := "level=error" END;
+      e.line := e.line + " event="; Quoted(e.line, name)
+    END
+  END
+RETURN status END Begin;
+
+(* The lengths first, since comparing texts takes longer than everything else here. *)
+PROCEDURE Reserved(key: STRING): BOOLEAN;
+VAR n: INTEGER; taken: BOOLEAN;
+BEGIN
+  n := LEN(key);
+  IF n = 5 THEN taken := (key = "level") OR (key = "event") ELSIF n = 7 THEN taken := key = "unix_ns" ELSIF n = 3 THEN taken := key = "cut" END
+RETURN taken END Reserved;
+
+(* Whether the event has this key. Each key in `keys` ends with a space. *)
+PROCEDURE Has(VAR e: Event; key: STRING): BOOLEAN;
+VAR i, k, n, size: INTEGER; found: BOOLEAN;
+BEGIN
+  i := 0; n := LEN(e.keys); size := LEN(key); found := FALSE;
+  WHILE ~found & (i < n) DO
+    k := 0; WHILE (k < size) & (e.keys[i + k] = key[k]) DO INC(k) END;
+    found := (k = size) & (e.keys[i + k] = " ");
+    INC(i, k); WHILE e.keys[i] # " " DO INC(i) END; INC(i)
+  END
+RETURN found END Has;
+
+PROCEDURE Start(VAR e: Event; key: STRING): INTEGER;
+VAR i, c, status: INTEGER;
+BEGIN
+  status := Ok;
+  IF ~e.begun THEN status := InvalidState
+  ELSIF (LEN(key) = 0) OR Reserved(key) THEN status := InvalidKey
+  ELSE
+    FOR i := 0 TO LEN(key) - 1 DO
+      c := ORD(key[i]);
+      IF ~(((c >= 65) & (c <= 90)) OR ((c >= 97) & (c <= 122)) OR (c = 95) OR
+           ((i > 0) & (((c >= 48) & (c <= 57)) OR (c = 45) OR (c = 46)))) THEN status := InvalidKey END
+    END;
+    IF (status = Ok) & Has(e, key) THEN status := Duplicate END;
+    IF status = Ok THEN e.keys := Take(e.keys) + (key + " "); IF ~e.off THEN e.line := Take(e.line) + (" " + key + "=") END END
+  END
+RETURN status END Start;
+
+(** Add key=value with a whole number. Like all calls that add a field, it changes the event only if it returns Ok. *)
+PROCEDURE Int*(VAR e: Event; key: STRING; value: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN status := Start(e, key); IF (status = Ok) & ~e.off THEN e.line := Take(e.line) + T.FromInt(value) END
+RETURN status END Int;
+
+(** Add key=true or key=false. *)
+PROCEDURE Bool*(VAR e: Event; key: STRING; value: BOOLEAN): INTEGER;
+VAR status: INTEGER;
+BEGIN status := Start(e, key); IF (status = Ok) & ~e.off THEN e.line := Take(e.line) + T.FromBool(value) END
+RETURN status END Bool;
+
+(*! Is the value a password, a token or something else that nobody should read in a log? Use Redacted. This writes what it is given. *)
+(** Add key="value". Quotes, backslashes, control characters, line separators and the characters that change the direction of
+    writing are escaped, so that a text can never start a line of its own, nor look like another. *)
+PROCEDURE Text*(VAR e: Event; key, value: STRING): INTEGER;
+VAR status: INTEGER;
+BEGIN status := Start(e, key); IF (status = Ok) & ~e.off THEN Quoted(e.line, value) END
+RETURN status END Text;
+
+(** Add a field whose value is always "[REDACTED]": it shows that there was a value, and never sees it. *)
+PROCEDURE Redacted*(VAR e: Event; key: STRING): INTEGER;
+RETURN Text(e, key, "[REDACTED]") END Redacted;
+
+(** Add the time of the event as unix_ns, in nanoseconds since 1 January 1970, 00:00 UTC. You have to read the clock. An event takes
+    one time. *)
+PROCEDURE At*(VAR e: Event; unixNanos: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Ok;
+  IF ~e.begun THEN status := InvalidState
+  ELSIF e.hasTime THEN status := Duplicate
+  ELSE e.hasTime := TRUE; IF ~e.off THEN e.line := Take(e.line) + (" unix_ns=" + T.FromInt(unixNanos)) END END
+RETURN status END At;
+
+(** The whole line with a line feed at the end. The event stays as it is, and you may add more. It is "", without a line feed, if the event is
+    off or `Begin` was not called: so write it with IO.Console.Print, since PrintLine would leave an empty line. *)
+PROCEDURE Line*(e: Event): STRING;
+VAR line: STRING;
+BEGIN IF e.line # "" THEN line := e.line + "\n" END
+RETURN line END Line;
+
+PROCEDURE Width(c: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN IF c < 80H THEN n := 1 ELSIF c < 800H THEN n := 2 ELSIF c < 10000H THEN n := 3 ELSE n := 4 END
+RETURN n END Width;
+
+(** The line in at most `maxBytes` bytes of UTF-8, with the line feed, for a receiver with a limit. If it is longer, its end is cut off and
+    cut=true comes last. Fields stay whole except a text, which may end earlier, but never within a character or an escape. Fields that you
+    added first stay. NoSpace if `maxBytes` is below MinBytes, InvalidState without `Begin`; then `line` is unchanged. `line` is ""
+    if the event is off. *)
+PROCEDURE Within*(e: Event; maxBytes: INTEGER; VAR line: STRING): INTEGER;
+VAR i, n, bytes, c, unit, keep, open, fields, status: INTEGER; quoted, close: BOOLEAN; part: STRING;
+BEGIN
+  status := Ok; n := LEN(e.line); i := 0; bytes := 0; keep := 0; fields := 0; quoted := FALSE; close := FALSE;
+  IF ~e.begun THEN status := InvalidState
+  ELSIF maxBytes < MinBytes THEN status := NoSpace
+  ELSIF e.off THEN line := ""
+  ELSE
+    (* As in Log.Fixed: the last place that leaves room for the mark. Then see whether the rest fits without one. *)
+    WHILE (i < n) & (bytes <= maxBytes - MarkBytes) DO
+      c := ORD(e.line[i]); unit := 1;
+      IF quoted THEN
+        IF (bytes < maxBytes - MarkBytes) & ((i > open) OR (fields = 1)) THEN keep := i; close := TRUE END;
+        IF c = 34 THEN quoted := FALSE
+        ELSIF c = 92 THEN IF e.line[i + 1] = "u" THEN unit := 6 ELSE unit := 2 END
+        END
+      ELSIF c = 32 THEN INC(fields); keep := i; close := FALSE
+      ELSIF c = 34 THEN quoted := TRUE; open := i + 1
+      END;
+      INC(i, unit); INC(bytes, unit - 1 + Width(c))
+    END;
+    WHILE (i < n) & (bytes < maxBytes) DO INC(bytes, Width(ORD(e.line[i]))); INC(i) END;
+    IF (i = n) & (bytes < maxBytes) THEN line := e.line + "\n"
+    ELSE
+      ASSERT(T.Substr(e.line, 0, keep, part)); IF close THEN part := part + "\"" END;
+      line := part + " cut=true\n"
+    END
+  END
+RETURN status END Within;
+END Log.

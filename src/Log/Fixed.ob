@@ -1,0 +1,265 @@
+(*! Writing a log line where no heap is allowed, or into an array that you reuse? Take this module. Everywhere else `Log` is
+    shorter to use. *)
+(** The lines of `Log`, written straight into your own array. Works with --heap none.
+
+    Pass the same array to each call of one event. Its length is the size of the longest line, with the line feed. What does not fit is cut
+    off, and the line says so at its end with cut=true, so put the most important fields first.
+
+    Names are written as byte literals, such as "status"::bytes. *)
+MODULE Log.Fixed;
+IMPORT Bytes, UTF8 := Text.UTF8;
+
+CONST
+  (** The call did what it says. *)
+  Ok* = 0;
+  (** `Begin` was not called or failed, `Finish` was called already, or the array has another length than at `Begin`. *)
+  InvalidState* = 1;
+  (** The level is not one of the four, or a part lies outside its array. *)
+  InvalidRange* = 2;
+  (** A key is a letter or _, then letters, digits, _, - and dots. level, event, unix_ns and cut are taken. *)
+  InvalidKey* = 3;
+  (** The event has this key, or a time, already. *)
+  Duplicate* = 4;
+  (** The array or the size is smaller than MinBytes. *)
+  NoSpace* = 5;
+  (** The text is not valid UTF-8. Nothing of it was written. *)
+  BadUTF8* = 6;
+  (** Level: details for the author of the program. *)
+  Debug* = 101;
+  (** Level: normal events. *)
+  Info* = 102;
+  (** Level: something is odd, but the work goes on. *)
+  Warn* = 103;
+  (** Level: something failed. *)
+  Error* = 104;
+  (** A threshold for `Enabled` that lets nothing through. It is not a level of an event. *)
+  Off* = 105;
+  (** The smallest size of a line. Less would not hold a level and the mark that the rest was cut. *)
+  MinBytes* = 30;   (* LIMITS.md#smallest-line *)
+  MarkBytes = 10;   (* " cut=true" and the line feed. LIMITS.md#mark-of-a-cut *)
+
+TYPE
+  (** An event on its way into your array. Copy it only together with the array.
+
+      `threshold` is that of an Event of `Log`: a level below it switches the event off, `Finish` then gives 0 bytes, and every call returns the
+      status that it returns otherwise, with one exception. A key that is repeated after the line was cut is a Duplicate here, while an event that
+      is on has forgotten it. The array is used for the keys. *)
+  Event* = RECORD threshold*: INTEGER; size, used, first: INTEGER; active, off, full, hasTime: BOOLEAN END;
+
+(** Whether events of this level are wanted: `level` is at least `threshold`. An event with a `threshold` asks by itself; ask here
+    before you collect values that are costly to get, since they are made before the event can decline them.
+
+    A threshold that is no level lets every event through, such as 0 in a variable that nobody has set: a missing line in a log is worse than
+    one too many. FALSE if `level` is not a level of an event. *)
+PROCEDURE Enabled*(threshold, level: INTEGER): BOOLEAN;
+RETURN (level >= Debug) & (level <= Error) & ((level >= threshold) OR (threshold > Off))
+END Enabled;
+
+(* The line has more than fits. Keep the longest beginning that leaves room for the mark and ends behind a field or, within a text, behind
+   a whole character or escape. A field of which no character fits goes as a whole. Log.Within cuts in the same places. *)
+PROCEDURE Cut(VAR e: Event; VAR line: ARRAY OF BYTE);
+VAR p, b, unit, keep, open, fields, i: INTEGER; quoted, close: BOOLEAN; mark: ARRAY 9 OF BYTE;   (* LIMITS.md#mark-of-a-cut *)
+BEGIN
+  p := 0; keep := 0; fields := 0; quoted := FALSE; close := FALSE; mark := " cut=true"::bytes;
+  WHILE p <= e.size - MarkBytes DO
+    b := line[p]; unit := 1;
+    IF quoted THEN
+      IF (p < e.size - MarkBytes) & ((p > open) OR (fields = 1)) THEN keep := p; close := TRUE END;
+      IF b = 34 THEN quoted := FALSE
+      ELSIF b = 92 THEN IF line[p + 1] = 117 THEN unit := 6 ELSE unit := 2 END
+      ELSIF b >= 240 THEN unit := 4 ELSIF b >= 224 THEN unit := 3 ELSIF b >= 192 THEN unit := 2 END
+    ELSIF b = 32 THEN INC(fields); keep := p; close := FALSE
+    ELSIF b = 34 THEN quoted := TRUE; open := p + 1
+    END;
+    INC(p, unit)
+  END;
+  IF close THEN line[keep] := 34; INC(keep) END;
+  FOR i := 0 TO 8 DO line[keep + i] := mark[i] END;   (* LIMITS.md#mark-of-a-cut *)
+  e.used := keep + 9; e.full := TRUE
+END Cut;
+
+(* The last byte of the array is for the line feed. *)
+PROCEDURE Put(VAR e: Event; VAR line: ARRAY OF BYTE; b: BYTE);
+BEGIN
+  IF ~e.full THEN IF e.used < e.size - 1 THEN line[e.used] := b; INC(e.used) ELSE Cut(e, line) END END
+END Put;
+
+PROCEDURE PutAll(VAR e: Event; VAR line: ARRAY OF BYTE; src: ARRAY OF BYTE);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO LEN(src) - 1 DO Put(e, line, src[i]) END
+END PutAll;
+
+PROCEDURE Escape(VAR e: Event; VAR line: ARRAY OF BYTE; n: INTEGER);
+VAR i: INTEGER; hex: ARRAY 16 OF BYTE;   (* LIMITS.md#digits *)
+BEGIN
+  hex := "0123456789abcdef"::bytes; PutAll(e, line, "\\u"::bytes); i := 4096;
+  REPEAT Put(e, line, hex[n DIV i MOD 16]); i := i DIV 16 UNTIL i = 0
+END Escape;
+
+(* The characters of three bytes that change the direction of writing, those that end a line, and the mark for the order of bytes. *)
+PROCEDURE Hidden(c: INTEGER): BOOLEAN;
+RETURN ((c >= 200EH) & (c <= 200FH)) OR ((c >= 2028H) & (c <= 202EH)) OR ((c >= 2066H) & (c <= 2069H)) OR (c = 0FEFFH) END Hidden;
+
+(* Valid UTF-8 *)
+PROCEDURE Quoted(VAR e: Event; VAR line: ARRAY OF BYTE; src: ARRAY OF BYTE; part: Bytes.Range);
+VAR i, stop, b, c: INTEGER;
+BEGIN
+  Put(e, line, 34); i := part.start; stop := part.start + part.count;
+  WHILE i < stop DO
+    b := src[i]; INC(i);
+    IF (b = 194) & (src[i] < 160) THEN Escape(e, line, src[i]); INC(i)
+    ELSIF (b = 216) & (src[i] = 156) THEN Escape(e, line, 61CH); INC(i)
+    ELSIF (b = 226) OR (b = 239) THEN
+      c := (b - 224) * 4096 + (src[i] - 128) * 64 + (src[i + 1] - 128);
+      IF Hidden(c) THEN Escape(e, line, c) ELSE Put(e, line, b); Put(e, line, src[i]); Put(e, line, src[i + 1]) END;
+      INC(i, 2)
+    ELSIF (b = 34) OR (b = 92) THEN Put(e, line, 92); Put(e, line, b)
+    ELSIF b = 10 THEN PutAll(e, line, "\\n"::bytes)
+    ELSIF b = 13 THEN PutAll(e, line, "\\r"::bytes)
+    ELSIF b = 9 THEN PutAll(e, line, "\\t"::bytes)
+    ELSIF (b < 32) OR (b = 127) THEN Escape(e, line, b)
+    ELSE Put(e, line, b) END
+  END;
+  Put(e, line, 34)
+END Quoted;
+
+(** Start a line with its level and what happened. The event and the array change only if this returns Ok.
+    NoSpace if the array is shorter than MinBytes. `threshold` stays: a level below it gives Ok, and an event that is off. *)
+PROCEDURE Begin*(VAR e: Event; VAR line: ARRAY OF BYTE; level: INTEGER; name: ARRAY OF BYTE): INTEGER;
+VAR fresh: Event; all: Bytes.Range; status, at: INTEGER;
+BEGIN
+  all.count := LEN(name); status := Ok;
+  IF (level < Debug) OR (level > Error) THEN status := InvalidRange
+  ELSIF LEN(line) < MinBytes THEN status := NoSpace
+  ELSIF UTF8.Validate(name, all, at) # UTF8.Ok THEN status := BadUTF8
+  ELSE
+    fresh.threshold := e.threshold; fresh.off := ~Enabled(e.threshold, level); e := fresh; e.active := TRUE; e.size := LEN(line);
+    IF ~e.off THEN
+      CASE level OF
+        Debug: PutAll(e, line, "level=debug event="::bytes)
+      | Info: PutAll(e, line, "level=info event="::bytes)
+      | Warn: PutAll(e, line, "level=warn event="::bytes)
+      | Error: PutAll(e, line, "level=error event="::bytes)
+      END;
+      Quoted(e, line, name, all); e.first := e.used
+    END
+  END
+RETURN status END Begin;
+
+(* Whether the line has this key. A quote within a text stands behind a backslash, so a field ends at the next space outside quotes. *)
+PROCEDURE Has(e: Event; line, key: ARRAY OF BYTE): BOOLEAN;
+VAR p, j: INTEGER; found, quoted: BOOLEAN;
+BEGIN
+  p := e.first; found := FALSE;
+  WHILE (p < e.used) & ~found DO
+    INC(p); j := 0; WHILE (j < LEN(key)) & (p + j < e.used) & (line[p + j] = key[j]) DO INC(j) END;
+    found := (j = LEN(key)) & (p + j < e.used) & (line[p + j] = 61); quoted := FALSE;
+    WHILE (p < e.used) & (quoted OR (line[p] # 32)) DO
+      IF line[p] = 34 THEN quoted := ~quoted ELSIF line[p] = 92 THEN INC(p) END; INC(p)
+    END
+  END
+RETURN found END Has;
+
+PROCEDURE Same(a, b: ARRAY OF BYTE): BOOLEAN;
+VAR i: INTEGER;
+BEGIN
+  i := 0; IF LEN(a) = LEN(b) THEN WHILE (i < LEN(a)) & (a[i] = b[i]) DO INC(i) END END
+RETURN (i = LEN(a)) & (LEN(a) = LEN(b)) END Same;
+
+PROCEDURE Check(e: Event; line, key: ARRAY OF BYTE): INTEGER;
+VAR i, b, status: INTEGER;
+BEGIN
+  status := Ok;
+  IF ~e.active OR (e.size # LEN(line)) THEN status := InvalidState
+  ELSIF LEN(key) = 0 THEN status := InvalidKey
+  ELSE
+    FOR i := 0 TO LEN(key) - 1 DO
+      b := key[i];
+      IF ~(((b >= 65) & (b <= 90)) OR ((b >= 97) & (b <= 122)) OR (b = 95) OR
+           ((i > 0) & (((b >= 48) & (b <= 57)) OR (b = 45) OR (b = 46)))) THEN status := InvalidKey END
+    END;
+    IF Same(key, "level"::bytes) OR Same(key, "event"::bytes) OR Same(key, "unix_ns"::bytes) OR Same(key, "cut"::bytes) THEN status := InvalidKey END;
+    IF (status = Ok) & Has(e, line, key) THEN status := Duplicate END
+  END
+RETURN status END Check;
+
+PROCEDURE Key(VAR e: Event; VAR line: ARRAY OF BYTE; key: ARRAY OF BYTE);
+BEGIN Put(e, line, 32); PutAll(e, line, key); Put(e, line, 61)
+END Key;
+
+PROCEDURE Number(VAR e: Event; VAR line: ARRAY OF BYTE; value: INTEGER);
+VAR digits: ARRAY 20 OF BYTE; n, digit: INTEGER;   (* LIMITS.md#digits *)
+BEGIN
+  IF value < 0 THEN Put(e, line, 45) END;
+  n := 0; IF value > 0 THEN value := -value END;   (* the smallest number has no positive one *)
+  REPEAT digit := (10 - value MOD 10) MOD 10; digits[n] := 48 + digit; INC(n); value := (value + digit) DIV 10 UNTIL value = 0;
+  WHILE n > 0 DO DEC(n); Put(e, line, digits[n]) END
+END Number;
+
+(** Add key=value with a whole number. Like all calls that add a field, it changes the line only if it returns Ok. Ok also if the field did
+    not fit; then WasCut is TRUE. *)
+PROCEDURE Int*(VAR e: Event; VAR line: ARRAY OF BYTE; key: ARRAY OF BYTE; value: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Check(e, line, key); IF status = Ok THEN Key(e, line, key); IF ~e.off THEN Number(e, line, value) END END
+RETURN status END Int;
+
+(** Add key=true or key=false. *)
+PROCEDURE Bool*(VAR e: Event; VAR line: ARRAY OF BYTE; key: ARRAY OF BYTE; value: BOOLEAN): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Check(e, line, key);
+  IF status = Ok THEN
+    Key(e, line, key);
+    IF e.off THEN ELSIF value THEN PutAll(e, line, "true"::bytes) ELSE PutAll(e, line, "false"::bytes) END
+  END
+RETURN status END Bool;
+
+(*! Is the value a password, a token or something else that nobody should read in a log? Use Redacted. This writes what it is given. *)
+(** Add key="value" with the UTF-8 in this part of `value`. Quotes, backslashes, control characters, line separators and the characters
+    that change the direction of writing are escaped, so that a text can never start a line of its own, nor look like another. *)
+PROCEDURE Text*(VAR e: Event; VAR line: ARRAY OF BYTE; key, value: ARRAY OF BYTE; part: Bytes.Range): INTEGER;
+VAR status, at: INTEGER;
+BEGIN
+  status := Check(e, line, key);
+  IF status = Ok THEN
+    IF ~Bytes.ValidRange(LEN(value), part.start, part.count) THEN status := InvalidRange
+    ELSIF UTF8.Validate(value, part, at) # UTF8.Ok THEN status := BadUTF8
+    ELSE Key(e, line, key); IF ~e.off THEN Quoted(e, line, value, part) END END
+  END
+RETURN status END Text;
+
+(** Add a field whose value is always "[REDACTED]": it shows that there was a value, and never sees it. *)
+PROCEDURE Redacted*(VAR e: Event; VAR line: ARRAY OF BYTE; key: ARRAY OF BYTE): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Check(e, line, key); IF status = Ok THEN Key(e, line, key); IF ~e.off THEN PutAll(e, line, "\"[REDACTED]\""::bytes) END END
+RETURN status END Redacted;
+
+(** Add the time of the event as unix_ns, in nanoseconds since 1 January 1970, 00:00 UTC. You have to read the clock. An event takes
+    one time. *)
+PROCEDURE At*(VAR e: Event; VAR line: ARRAY OF BYTE; unixNanos: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Ok;
+  IF ~e.active OR (e.size # LEN(line)) THEN status := InvalidState
+  ELSIF e.hasTime THEN status := Duplicate
+  ELSE e.hasTime := TRUE; IF ~e.off THEN Key(e, line, "unix_ns"::bytes); Number(e, line, unixNanos) END END
+RETURN status END At;
+
+(** Whether something did not fit. The line then ends with cut=true. FALSE for an event that is off. *)
+PROCEDURE WasCut*(e: Event): BOOLEAN;
+RETURN e.full & ~e.off END WasCut;
+
+(** End the line. It is in the first `used` bytes of the array, with a line feed at the end. `used` is 0 if the event is off, and
+    unchanged unless this returns Ok. *)
+PROCEDURE Finish*(VAR e: Event; VAR line: ARRAY OF BYTE; VAR used: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Ok;
+  IF ~e.active OR (e.size # LEN(line)) THEN status := InvalidState
+  ELSE
+    e.active := FALSE; IF e.off THEN used := 0 ELSE line[e.used] := 10; used := e.used + 1 END
+  END
+RETURN status END Finish;
+END Log.Fixed.
