@@ -1,12 +1,7 @@
-# Log · current scope
+# Log
 
-The original [plan](evidence/archive/TODO.md) is preserved. The 0.1.0 core
-constructs bounded structured events with deterministic single-line encoding.
-It borrows input only for each call and does no destination IO or clock reads.
+Sink delivery and clocks belong to the caller.
 
-- [x] Check deterministic bytes, UTF-8/control escaping, explicit timestamps,
-  field budgets, redaction, atomic output, one-byte stop/retry and mutations.
-- [x] Verify the local capsule and installed heap-free consumer with a cold
-  frozen restore against the pinned stdlib.
-- [ ] Defer JSON/telemetry adapters, transports, global policy and optional
-  drop counters until concrete callers define their contracts.
+## Oberon Patterns review
+
+The bytes handbook's preflight and commit pattern informs the two-pass builder: validate and count first, then commit. Refusals leave event state and backing storage unchanged, so clients can retry. The storage client checks long keys, caller-selected capacities and failed insertion. No new handbook entry is proposed.

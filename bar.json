@@ -1,30 +1,179 @@
 {
   "format": "oberon.bar/1",
   "promises": [
-    { "id": "LINE", "statement": "Writes one line an event, with every control byte and line separator escaped.",
-      "clients": ["self", "demo"], "faults": ["newline"] },
-    { "id": "FIELDS", "statement": "Refuses reserved, repeated, malformed or too many fields, and never shows a redacted value.",
-      "clients": ["self"], "faults": ["quota", "reserved"] },
-    { "id": "KEEP", "statement": "A refused field or event leaves the event as it was.",
-      "clients": ["self"], "faults": ["keep"] },
-    { "id": "FIT", "statement": "Writes the whole line or nothing.",
-      "clients": ["self", "demo"], "faults": ["short"] }
+    {
+      "id": "LINE",
+      "statement": "Writes one line an event, with every control byte and line separator escaped.",
+      "clients": [
+        "self",
+        "demo"
+      ],
+      "faults": [
+        "newline"
+      ]
+    },
+    {
+      "id": "FIELDS",
+      "statement": "Refuses reserved, repeated, malformed or too many fields, and never shows a redacted value.",
+      "clients": [
+        "self"
+      ],
+      "faults": [
+        "quota",
+        "reserved"
+      ]
+    },
+    {
+      "id": "KEEP",
+      "statement": "A refused field or event leaves the event as it was.",
+      "clients": [
+        "self"
+      ],
+      "faults": [
+        "keep"
+      ]
+    },
+    {
+      "id": "FIT",
+      "statement": "Writes the whole line or nothing.",
+      "clients": [
+        "self",
+        "demo"
+      ],
+      "faults": [
+        "short"
+      ]
+    },
+    {
+      "id": "STORAGE",
+      "statement": "Caller-owned encoded bytes and field indexes set capacities, including keys longer than 32 bytes and events larger than 4096 bytes; refusal preserves storage and event for retry.",
+      "clients": [
+        "storage"
+      ],
+      "faults": [
+        "key-limit",
+        "storage-rollback"
+      ]
+    }
   ],
   "clients": [
-    { "id": "self", "package": "tests", "profiles": ["debug", "optimized", "heap-free"] },
-    { "id": "demo", "package": "tests", "main": "examples/Main.ob", "profiles": ["debug", "optimized", "heap-free"] }
+    {
+      "id": "self",
+      "package": "tests",
+      "profiles": [
+        "debug",
+        "optimized",
+        "heap-free"
+      ]
+    },
+    {
+      "id": "demo",
+      "package": "tests",
+      "main": "examples/Main.ob",
+      "profiles": [
+        "debug",
+        "optimized",
+        "heap-free"
+      ]
+    },
+    {
+      "id": "storage",
+      "package": "tests",
+      "main": "tests/Storage.ob",
+      "profiles": [
+        "debug",
+        "optimized",
+        "heap-free"
+      ]
+    }
   ],
   "faults": [
-    { "id": "newline", "file": "src/Log.ob", "client": "self",
-      "old": "ELSIF b = 10 THEN Put(e, 92); Put(e, 110)", "new": "ELSIF b = 10 THEN Put(e, 10)", "caught": {"at": "ASSERT(L.Encode(e, out, used) = L.Ok); ASSERT(used = 145)"} },
-    { "id": "quota", "file": "src/Log.ob", "client": "self",
-      "old": "IF (status = Ok) & (e.count = e.maxFields) THEN status := TooManyFields END", "new": "IF FALSE THEN status := TooManyFields END", "caught": {"at": "ASSERT(L.Bool(e, key, kp, TRUE) = L.TooManyFields)"} },
-    { "id": "reserved", "file": "src/Log.ob", "client": "self",
-      "old": "IF (status = Ok) & Reserved(key, part) THEN status := InvalidKey END;", "new": "", "caught": {"says": "Main.ob:307:"} },
-    { "id": "keep", "file": "src/Log.ob", "client": "self",
-      "old": "Level(tmp, level); Quoted(tmp, name, part);\n    IF tmp.failed THEN status := TooLarge", "new": "Level(tmp, level); Quoted(tmp, name, part);\n    IF tmp.failed THEN e := tmp; status := TooLarge", "caught": {"says": "Main.ob:125:"} },
-    { "id": "short", "file": "src/Log.ob", "client": "self",
-      "old": "ELSIF (e.used >= LEN(dst)-used) THEN status := NoSpace", "new": "ELSIF (e.used >= LEN(dst)-used) THEN used := 0; status := NoSpace", "caught": {"at": "ASSERT(L.Encode(e, short, used) = L.NoSpace); ASSERT(used = 1)"} }
+    {
+      "id": "newline",
+      "file": "src/Log.ob",
+      "client": "self",
+      "old": "ELSIF b = 10 THEN Put(e, data, 92); Put(e, data, 110)",
+      "new": "ELSIF b = 10 THEN Put(e, data, 10)",
+      "caught": {
+        "at": "ASSERT(L.Encode(e, out, used) = L.Ok); ASSERT(used = 145)"
+      }
+    },
+    {
+      "id": "quota",
+      "file": "src/Log.ob",
+      "client": "self",
+      "old": "IF (status = Ok) & (e.count = e.maxFields) THEN status := TooManyFields END",
+      "new": "IF FALSE THEN status := TooManyFields END",
+      "caught": {
+        "at": "ASSERT(L.Bool(e, key, kp, TRUE) = L.TooManyFields)"
+      }
+    },
+    {
+      "id": "reserved",
+      "file": "src/Log.ob",
+      "client": "self",
+      "old": "IF (status = Ok) & Reserved(key, part) THEN status := InvalidKey END;",
+      "new": "",
+      "caught": {
+        "at": "ASSERT((L.Bool(e, key, kp, TRUE) = L.InvalidKey) & (kp.count = 5))"
+      }
+    },
+    {
+      "id": "keep",
+      "file": "src/Log.ob",
+      "client": "self",
+      "old": "IF status = Ok THEN e.state.dry := FALSE; status := BeginCore",
+      "new": "IF status # Ok THEN e.state.active := FALSE END; IF status = Ok THEN e.state.dry := FALSE; status := BeginCore",
+      "caught": {
+        "at": "ASSERT((L.Encode(e, exact, used) = L.Ok) & (used = 62))"
+      }
+    },
+    {
+      "id": "short",
+      "file": "src/Log.ob",
+      "client": "self",
+      "old": "ELSIF (e.used >= LEN(dst)-used) THEN status := NoSpace",
+      "new": "ELSIF (e.used >= LEN(dst)-used) THEN used := 0; status := NoSpace",
+      "caught": {
+        "at": "ASSERT(L.Encode(e, short, used) = L.NoSpace); ASSERT(used = 1)"
+      }
+    },
+    {
+      "id": "key-limit",
+      "file": "src/Log.ob",
+      "client": "storage",
+      "old": "((e.keyLimit > 0) & (part.count > e.keyLimit))",
+      "new": "(part.count > MaxKey)",
+      "caught": {
+        "at": "ASSERT(L.IntWith(state, data, fields, key, range, 1) = L.Ok)"
+      }
+    },
+    {
+      "id": "storage-rollback",
+      "file": "src/Log.ob",
+      "client": "storage",
+      "old": "IF status = Ok THEN status := TextCore(e, data, fields, key, keyPart, value, valuePart) END",
+      "new": "IF status # Ok THEN data[0] := 0 END; IF status = Ok THEN status := TextCore(e, data, fields, key, keyPart, value, valuePart) END",
+      "caught": {
+        "at": "FOR i := 0 TO LEN(data)-1 DO ASSERT((data[i] = snapshot[i]) & (LEN(data) = 6000)) END"
+      }
+    }
   ],
-  "example": { "package": "examples", "main": "examples/Main.ob", "profile": "heap-free" }
+  "example": {
+    "package": "examples",
+    "main": "examples/src/Main.ob",
+    "profile": "optimized"
+  },
+  "jobs": [
+    {
+      "id": "request",
+      "ask": "Build an info event named request with integer status 200 and a redacted token field; encode and print the resulting line.",
+      "expect": "level=info event=\"request\" status=200 token=\"[REDACTED]\""
+    },
+    {
+      "id": "duplicate",
+      "ask": "Build an event named check, add integer field value, then try to add it a second time. Print duplicate if the library rejects the second field.",
+      "expect": "duplicate"
+    }
+  ]
 }

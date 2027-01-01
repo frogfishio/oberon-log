@@ -1,0 +1,72 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE Main;
+IMPORT L := Log, Bytes;
+
+PROCEDURE Put(VAR dst: ARRAY OF BYTE; text: ARRAY OF CHAR);
+VAR i: INTEGER;
+BEGIN i := 0; WHILE text[i] # 0X DO dst[i] := ORD(text[i]); INC(i) END END Put;
+
+PROCEDURE Boundaries;
+VAR e, empty: L.State; fields: ARRAY 1 OF L.Field; data: ARRAY 21 OF BYTE;
+    short: ARRAY 20 OF BYTE; out, snapshot: ARRAY 21 OF BYTE; name: ARRAY 1 OF BYTE;
+    roomy: ARRAY 64 OF BYTE; one: ARRAY 1 OF L.Field; other: ARRAY 1 OF BYTE;
+    part: Bytes.Range; n, i: INTEGER;
+BEGIN
+  name[0] := 120; part.start := 0; part.count := 1;
+  ASSERT(L.IntWith(empty, data, fields, name, part, 1) = L.InvalidState);
+  ASSERT(L.BeginWith(e, data, fields, L.Info, name, part) = L.Ok);
+  n := 0; ASSERT(L.EncodeWith(e, data, fields, out, n) = L.Ok); ASSERT(n = 21);
+  FOR i := 0 TO 19 DO short[i] := 77 END; n := 0;
+  ASSERT(L.EncodeWith(e, data, fields, short, n) = L.NoSpace); ASSERT(n = 0);
+  FOR i := 0 TO 19 DO ASSERT(short[i] = 77) END;
+  FOR i := 0 TO 20 DO snapshot[i] := data[i] END;
+  ASSERT(L.BeginWith(e, short, fields, L.Info, name, part) = L.TooLarge);
+  FOR i := 0 TO 20 DO ASSERT(data[i] = snapshot[i]) END;
+  FOR i := 0 TO 19 DO ASSERT(short[i] = 77) END;
+  n := 0; ASSERT(L.EncodeWith(e, data, fields, out, n) = L.Ok); ASSERT(n = 21);
+  ASSERT(L.BeginWith(e, roomy, one, L.Info, name, part) = L.Ok);
+  ASSERT(L.BoolWith(e, roomy, one, name, part, TRUE) = L.Ok);
+  other[0] := 121;
+  ASSERT(L.BoolWith(e, roomy, one, other, part, TRUE) = L.TooManyFields)
+END Boundaries;
+
+PROCEDURE main(): INTEGER;
+VAR state: L.State; fields: ARRAY 40 OF L.Field; fewer: ARRAY 39 OF L.Field;
+    data, snapshot, out: ARRAY 6000 OF BYTE; small: ARRAY 20 OF BYTE;
+    name: ARRAY 1 OF BYTE; key: ARRAY 40 OF BYTE; payload: ARRAY 5000 OF BYTE;
+    range, value: Bytes.Range; text: ARRAY 7 OF CHAR; i, n, before: INTEGER;
+BEGIN
+  Boundaries;
+  name[0] := 120; range.start := 0; range.count := 1;
+  FOR i := 0 TO LEN(data)-1 DO data[i] := 77 END;
+  ASSERT(L.BeginWith(state, data, fields, L.Info, name, range) = L.Ok);
+  FOR i := 0 TO 39 DO key[i] := 97 END;
+  range.count := 40; ASSERT(L.IntWith(state, data, fields, key, range, 1) = L.Ok);
+  ASSERT(L.IntWith(state, data, fields, key, range, 2) = L.Duplicate);
+  FOR i := 0 TO 33 DO
+    key[39] := 65 + i DIV 26; key[38] := 65 + i MOD 26;
+    ASSERT(L.BoolWith(state, data, fields, key, range, TRUE) = L.Ok)
+  END;
+  FOR i := 0 TO LEN(payload)-1 DO payload[i] := 120 END;
+  text := "text"; Put(key, text); range.count := 4;
+  value.start := 0; value.count := 3000;
+  ASSERT(L.TextWith(state, data, fields, key, range, payload, value) = L.Ok);
+  n := 0; ASSERT(L.EncodeWith(state, data, fields, out, n) = L.Ok); ASSERT(n > 4096);
+  text := "big"; Put(key, text); range.count := 3; value.count := LEN(payload);
+  FOR i := 0 TO LEN(data)-1 DO snapshot[i] := data[i] END;
+  ASSERT(L.TextWith(state, data, fields, key, range, payload, value) = L.TooLarge);
+  FOR i := 0 TO LEN(data)-1 DO ASSERT((data[i] = snapshot[i]) & (LEN(data) = 6000)) END;
+  ASSERT(L.IntWith(state, data, fewer, key, range, 1) = L.InvalidRange);
+  FOR i := 0 TO LEN(data)-1 DO ASSERT(data[i] = snapshot[i]) END;
+  n := 0; ASSERT(L.EncodeWith(state, data, fields, out, n) = L.Ok); before := n;
+  FOR i := 0 TO LEN(small)-1 DO small[i] := 77 END; n := 0;
+  ASSERT(L.EncodeWith(state, data, fields, small, n) = L.NoSpace);
+  ASSERT(n = 0); FOR i := 0 TO LEN(small)-1 DO ASSERT(small[i] = 77) END;
+  n := 0; ASSERT(L.EncodeWith(state, data, fields, out, n) = L.Ok); ASSERT(n = before);
+  text := "secret"; Put(key, text);
+  range.count := 6; ASSERT(L.RedactedWith(state, data, fields, key, range) = L.Ok);
+  ASSERT(L.AtWith(state, data, fields, -1) = L.Ok);
+  ASSERT(L.AtWith(state, data, fields, 0) = L.Duplicate)
+RETURN 0 END main;
+END Main.

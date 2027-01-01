@@ -1,0 +1,26 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE Main;
+IMPORT L := Log, Bytes, IO, Console := IO.Console;
+
+PROCEDURE Put(VAR dst: ARRAY OF BYTE; text: ARRAY OF CHAR): INTEGER;
+VAR i: INTEGER;
+BEGIN i := 0; WHILE text[i] # 0X DO dst[i] := ORD(text[i]); INC(i) END
+RETURN i END Put;
+
+PROCEDURE main(): INTEGER;
+VAR e: L.State; fields: ARRAY 4 OF L.Field; data, out: ARRAY 128 OF BYTE;
+    input: ARRAY 32 OF BYTE; text: ARRAY 32 OF CHAR; part, written: Bytes.Range;
+    n, used, sent: INTEGER;
+BEGIN
+  text := "request"; n := Put(input, text); part.start := 0; part.count := n;
+  ASSERT(L.BeginWith(e, data, fields, L.Info, input, part) = L.Ok);
+  text := "status"; n := Put(input, text); part.count := n;
+  ASSERT(L.IntWith(e, data, fields, input, part, 200) = L.Ok);
+  text := "token"; n := Put(input, text); part.count := n;
+  ASSERT(L.RedactedWith(e, data, fields, input, part) = L.Ok);
+  used := 0; ASSERT(L.EncodeWith(e, data, fields, out, used) = L.Ok);
+  written.start := 0; written.count := used;
+  ASSERT((Console.WriteAllRange(Console.Stdout, out, written, sent) = IO.Ok) & (sent = used))
+RETURN 0 END main;
+END Main.

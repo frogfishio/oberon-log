@@ -1,3 +1,5 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
 MODULE Log;
 IMPORT Bytes, UTF8 := Text.UTF8;
 
@@ -5,100 +7,130 @@ CONST
   Ok* = 0; InvalidState* = 1; InvalidRange* = 2; InvalidKey* = 3; Duplicate* = 4;
   TooManyFields* = 5; TooLarge* = 6; NoSpace* = 7; BadUTF8* = 8;
   Debug* = 0; Info* = 1; Warn* = 2; Error* = 3; Off* = 4;
+  (* Legacy compatibility capacities; see LIMITS.md#legacy-event. *)
   MaxBytes* = 4096; MaxFields* = 32; MaxKey* = 32;
 
 TYPE
-  Event* = RECORD
-    data: ARRAY MaxBytes OF BYTE; starts, lengths: ARRAY MaxFields OF INTEGER;
-    used, count, maxBytes, maxFields: INTEGER;
-    active, failed, hasTime: BOOLEAN
+  (** Caller-owned field-index entry; its fields are private. *)
+  Field* = RECORD start, length: INTEGER END;
+  (** Compact event state; retain the same backing arrays between calls. *)
+  State* = RECORD
+    used, count, maxBytes, maxFields, dataSize, fieldSize, keyLimit: INTEGER;
+    active, failed, hasTime, dry: BOOLEAN
   END;
+  (** Compatibility event with embedded fixed-capacity storage. *)
+  Event* = RECORD state: State; data: ARRAY MaxBytes OF BYTE; fields: ARRAY MaxFields OF Field END;
 
+(** Return whether level passes a threshold. *)
 PROCEDURE Enabled*(threshold, level: INTEGER): BOOLEAN;
 RETURN (threshold >= Debug) & (threshold <= Off) & (level >= Debug) & (level <= Error) & (level >= threshold)
 END Enabled;
 
-PROCEDURE Put(VAR e: Event; b: BYTE);
+(* Append one encoded byte during a counting or committing pass. *)
+PROCEDURE Put(VAR e: State; VAR data: ARRAY OF BYTE; b: BYTE);
 BEGIN
-  IF e.used < e.maxBytes-1 THEN e.data[e.used] := b; INC(e.used) ELSE e.failed := TRUE END
+  IF e.used < e.maxBytes-1 THEN IF ~e.dry THEN data[e.used] := b END; INC(e.used) ELSE e.failed := TRUE END
 END Put;
 
-PROCEDURE Level(VAR e: Event; level: INTEGER);
+(* Append a fixed ASCII word through the same counting and writing path. *)
+PROCEDURE Literal(VAR e: State; VAR data: ARRAY OF BYTE; text: ARRAY OF CHAR);
+VAR i: INTEGER;
 BEGIN
-  Put(e, 108); Put(e, 101); Put(e, 118); Put(e, 101); Put(e, 108); Put(e, 61);
+  i := 0; WHILE text[i] # 0X DO Put(e, data, ORD(text[i])); INC(i) END
+END Literal;
+
+(* Append the level and event-name prefix. LIMITS.md#literal-scratch *)
+PROCEDURE Level(VAR e: State; VAR data: ARRAY OF BYTE; level: INTEGER);
+VAR text: ARRAY 8 OF CHAR;
+BEGIN
+  text := "level="; Literal(e, data, text);
   CASE level OF
-    0: Put(e, 100); Put(e, 101); Put(e, 98); Put(e, 117); Put(e, 103)
-  | 1: Put(e, 105); Put(e, 110); Put(e, 102); Put(e, 111)
-  | 2: Put(e, 119); Put(e, 97); Put(e, 114); Put(e, 110)
-  | 3: Put(e, 101); Put(e, 114); Put(e, 114); Put(e, 111); Put(e, 114)
+    0: text := "debug"
+  | 1: text := "info"
+  | 2: text := "warn"
+  | 3: text := "error"
   END;
-  Put(e, 32); Put(e, 101); Put(e, 118); Put(e, 101); Put(e, 110); Put(e, 116); Put(e, 61)
+  Literal(e, data, text); text := " event="; Literal(e, data, text)
 END Level;
 
+(* Return one lowercase hexadecimal digit. *)
 PROCEDURE Hex(n: INTEGER): BYTE;
 VAR b: BYTE;
 BEGIN IF n < 10 THEN b := 48+n ELSE b := 87+n END RETURN b END Hex;
 
-PROCEDURE Quoted(VAR e: Event; src: ARRAY OF BYTE; part: Bytes.Range);
+(* Append a validated UTF-8 string with line-safe escapes. *)
+PROCEDURE Quoted(VAR e: State; VAR data: ARRAY OF BYTE; src: ARRAY OF BYTE; part: Bytes.Range);
 VAR i, b, next: INTEGER;
 BEGIN
-  Put(e, 34); i := 0;
+  Put(e, data, 34); i := 0;
   WHILE i < part.count DO
     b := src[part.start+i];
     IF (b = 194) & (part.count-i >= 2) & (src[part.start+i+1] >= 128) & (src[part.start+i+1] <= 159) THEN
       next := src[part.start+i+1];
-      Put(e, 92); Put(e, 117); Put(e, 48); Put(e, 48); Put(e, Hex(next DIV 16)); Put(e, Hex(next MOD 16)); INC(i, 2)
+      Put(e, data, 92); Put(e, data, 117); Put(e, data, 48); Put(e, data, 48); Put(e, data, Hex(next DIV 16)); Put(e, data, Hex(next MOD 16)); INC(i, 2)
     ELSIF (b = 226) & (part.count-i >= 3) & (src[part.start+i+1] = 128) &
           ((src[part.start+i+2] = 168) OR (src[part.start+i+2] = 169)) THEN
       next := src[part.start+i+2];
-      Put(e, 92); Put(e, 117); Put(e, 50); Put(e, 48); Put(e, 50); Put(e, Hex(next MOD 16)); INC(i, 3)
+      Put(e, data, 92); Put(e, data, 117); Put(e, data, 50); Put(e, data, 48); Put(e, data, 50); Put(e, data, Hex(next MOD 16)); INC(i, 3)
     ELSE
-      IF (b = 34) OR (b = 92) THEN Put(e, 92); Put(e, b)
-      ELSIF b = 10 THEN Put(e, 92); Put(e, 110)
-      ELSIF b = 13 THEN Put(e, 92); Put(e, 114)
-      ELSIF b = 9 THEN Put(e, 92); Put(e, 116)
+      IF (b = 34) OR (b = 92) THEN Put(e, data, 92); Put(e, data, b)
+      ELSIF b = 10 THEN Put(e, data, 92); Put(e, data, 110)
+      ELSIF b = 13 THEN Put(e, data, 92); Put(e, data, 114)
+      ELSIF b = 9 THEN Put(e, data, 92); Put(e, data, 116)
       ELSIF (b < 32) OR (b = 127) THEN
-        Put(e, 92); Put(e, 117); Put(e, 48); Put(e, 48); Put(e, Hex(b DIV 16)); Put(e, Hex(b MOD 16))
-      ELSE Put(e, b) END;
+        Put(e, data, 92); Put(e, data, 117); Put(e, data, 48); Put(e, data, 48); Put(e, data, Hex(b DIV 16)); Put(e, data, Hex(b MOD 16))
+      ELSE Put(e, data, b) END;
       INC(i)
     END
   END;
-  Put(e, 34)
+  Put(e, data, 34)
 END Quoted;
 
-PROCEDURE Begin*(VAR e: Event; level: INTEGER; name: ARRAY OF BYTE; part: Bytes.Range;
-                 maxFields, maxBytes: INTEGER): INTEGER;
-VAR tmp: Event; status, at: INTEGER;
+(* Initialize a complete event after validation. *)
+PROCEDURE BeginCore(VAR e: State; VAR data: ARRAY OF BYTE; VAR fields: ARRAY OF Field; level: INTEGER; name: ARRAY OF BYTE; part: Bytes.Range;
+                 maxFields, maxBytes, keyLimit: INTEGER): INTEGER;
+VAR tmp: State; status, at: INTEGER;
 BEGIN
-  IF (level < Debug) OR (level > Error) OR (maxFields < 0) OR (maxFields > MaxFields) OR
-     (maxBytes < 1) OR (maxBytes > MaxBytes) OR ~Bytes.ValidRange(LEN(name), part.start, part.count) THEN status := InvalidRange
+  IF (level < Debug) OR (level > Error) OR (maxFields < 0) OR (maxFields > LEN(fields)) OR
+     (maxBytes < 1) OR (maxBytes > LEN(data)) OR ~Bytes.ValidRange(LEN(name), part.start, part.count) THEN status := InvalidRange
   ELSIF UTF8.Validate(name, part, at) # UTF8.Ok THEN status := BadUTF8
   ELSE
-    tmp.maxFields := maxFields; tmp.maxBytes := maxBytes; tmp.active := TRUE;
-    Level(tmp, level); Quoted(tmp, name, part);
+    tmp.dry := e.dry; tmp.keyLimit := keyLimit; tmp.dataSize := LEN(data); tmp.fieldSize := LEN(fields); tmp.maxFields := maxFields; tmp.maxBytes := maxBytes; tmp.active := TRUE;
+    Level(tmp, data, level); Quoted(tmp, data, name, part);
     IF tmp.failed THEN status := TooLarge ELSE e := tmp; status := Ok END
   END
-RETURN status END Begin;
+RETURN status END BeginCore;
 
+(* Compare a byte range with a fixed ASCII word. *)
+PROCEDURE Word(key: ARRAY OF BYTE; part: Bytes.Range; text: ARRAY OF CHAR): BOOLEAN;
+VAR i: INTEGER; same: BOOLEAN;
+BEGIN
+  i := 0; same := TRUE;
+  WHILE (i < part.count) & same DO
+    IF (text[i] = 0X) OR (key[part.start+i] # ORD(text[i])) THEN same := FALSE ELSE INC(i) END
+  END;
+  IF same THEN same := text[i] = 0X END
+RETURN same END Word;
+
+(* Recognize field names reserved by the event format. LIMITS.md#literal-scratch *)
 PROCEDURE Reserved(key: ARRAY OF BYTE; part: Bytes.Range): BOOLEAN;
-VAR yes: BOOLEAN;
+VAR text: ARRAY 8 OF CHAR; yes: BOOLEAN;
 BEGIN
   yes := FALSE;
   IF part.count = 5 THEN
-    yes := ((key[part.start] = 108) & (key[part.start+1] = 101) & (key[part.start+2] = 118) & (key[part.start+3] = 101) & (key[part.start+4] = 108)) OR
-           ((key[part.start] = 101) & (key[part.start+1] = 118) & (key[part.start+2] = 101) & (key[part.start+3] = 110) & (key[part.start+4] = 116))
-  ELSIF part.count = 7 THEN
-    yes := (key[part.start] = 117) & (key[part.start+1] = 110) & (key[part.start+2] = 105) &
-           (key[part.start+3] = 120) & (key[part.start+4] = 95) & (key[part.start+5] = 110) & (key[part.start+6] = 115)
+    text := "level"; yes := Word(key, part, text);
+    IF ~yes THEN text := "event"; yes := Word(key, part, text) END
+  ELSIF part.count = 7 THEN text := "unix_ns"; yes := Word(key, part, text)
   END
 RETURN yes END Reserved;
 
-PROCEDURE StartField(VAR e: Event; key: ARRAY OF BYTE; part: Bytes.Range): INTEGER;
+(* Validate and begin a unique field. *)
+PROCEDURE StartField(VAR e: State; VAR data: ARRAY OF BYTE; VAR fields: ARRAY OF Field; key: ARRAY OF BYTE; part: Bytes.Range): INTEGER;
 VAR i, j, b, status, start: INTEGER; same: BOOLEAN;
 BEGIN
   IF ~e.active THEN status := InvalidState
   ELSIF ~Bytes.ValidRange(LEN(key), part.start, part.count) THEN status := InvalidRange
-  ELSIF (part.count = 0) OR (part.count > MaxKey) THEN status := InvalidKey
+  ELSIF (part.count = 0) OR ((e.keyLimit > 0) & (part.count > e.keyLimit)) THEN status := InvalidKey
   ELSE
     status := Ok; i := 0;
     WHILE (i < part.count) & (status = Ok) DO
@@ -110,105 +142,226 @@ BEGIN
     IF (status = Ok) & Reserved(key, part) THEN status := InvalidKey END;
     i := 0;
     WHILE (i < e.count) & (status = Ok) DO
-      same := e.lengths[i] = part.count; j := 0;
-      WHILE same & (j < part.count) DO same := e.data[e.starts[i]+j] = key[part.start+j]; INC(j) END;
+      same := fields[i].length = part.count; j := 0;
+      WHILE same & (j < part.count) DO same := data[fields[i].start+j] = key[part.start+j]; INC(j) END;
       IF same THEN status := Duplicate END; INC(i)
     END;
     IF (status = Ok) & (e.count = e.maxFields) THEN status := TooManyFields END;
     IF status = Ok THEN
-      Put(e, 32); start := e.used;
-      FOR i := 0 TO part.count-1 DO Put(e, key[part.start+i]) END;
-      Put(e, 61);
+      Put(e, data, 32); start := e.used;
+      FOR i := 0 TO part.count-1 DO Put(e, data, key[part.start+i]) END;
+      Put(e, data, 61);
       IF e.failed THEN status := TooLarge
-      ELSE e.starts[e.count] := start; e.lengths[e.count] := part.count; INC(e.count) END
+      ELSE IF ~e.dry THEN fields[e.count].start := start; fields[e.count].length := part.count END; INC(e.count) END
     END
   END
 RETURN status END StartField;
 
-PROCEDURE Number(VAR e: Event; value: INTEGER);
-VAR digits: ARRAY 20 OF BYTE; n, i: INTEGER;
+(* Append a signed decimal INTEGER. LIMITS.md#integer-decimal LIMITS.md#literal-scratch *)
+PROCEDURE Number(VAR e: State; VAR data: ARRAY OF BYTE; value: INTEGER);
+VAR digits: ARRAY 19 OF BYTE; text: ARRAY 21 OF CHAR; n, i: INTEGER;
 BEGIN
   IF value = (-9223372036854775807-1) THEN
-    Put(e, 45); Put(e, 57); Put(e, 50); Put(e, 50); Put(e, 51); Put(e, 51); Put(e, 55);
-    Put(e, 50); Put(e, 48); Put(e, 51); Put(e, 54); Put(e, 56); Put(e, 53); Put(e, 52);
-    Put(e, 55); Put(e, 55); Put(e, 53); Put(e, 56); Put(e, 48); Put(e, 56)
+    text := "-9223372036854775808"; Literal(e, data, text)
   ELSE
-    IF value < 0 THEN Put(e, 45); value := -value END;
+    IF value < 0 THEN Put(e, data, 45); value := -value END;
     n := 0;
     REPEAT digits[n] := 48 + value MOD 10; INC(n); value := value DIV 10 UNTIL value = 0;
-    WHILE n > 0 DO DEC(n); Put(e, digits[n]) END
+    WHILE n > 0 DO DEC(n); Put(e, data, digits[n]) END
   END
 END Number;
 
-PROCEDURE Int*(VAR e: Event; key: ARRAY OF BYTE; part: Bytes.Range; value: INTEGER): INTEGER;
-VAR tmp: Event; status: INTEGER;
+(* Append an integer field. *)
+PROCEDURE IntCore(VAR e: State; VAR data: ARRAY OF BYTE; VAR fields: ARRAY OF Field; key: ARRAY OF BYTE; part: Bytes.Range; value: INTEGER): INTEGER;
+VAR tmp: State; status: INTEGER;
 BEGIN
-  tmp := e; status := StartField(tmp, key, part);
+  tmp := e; status := StartField(tmp, data, fields, key, part);
   IF status = Ok THEN
-    Number(tmp, value);
+    Number(tmp, data, value);
     IF tmp.failed THEN status := TooLarge ELSE e := tmp END
   END
-RETURN status END Int;
+RETURN status END IntCore;
 
-PROCEDURE Bool*(VAR e: Event; key: ARRAY OF BYTE; part: Bytes.Range; value: BOOLEAN): INTEGER;
-VAR tmp: Event; status: INTEGER;
+(* Append a Boolean field. LIMITS.md#literal-scratch *)
+PROCEDURE BoolCore(VAR e: State; VAR data: ARRAY OF BYTE; VAR fields: ARRAY OF Field; key: ARRAY OF BYTE; part: Bytes.Range; value: BOOLEAN): INTEGER;
+VAR tmp: State; status: INTEGER; text: ARRAY 6 OF CHAR;
 BEGIN
-  tmp := e; status := StartField(tmp, key, part);
+  tmp := e; status := StartField(tmp, data, fields, key, part);
   IF status = Ok THEN
-    IF value THEN Put(tmp, 116); Put(tmp, 114); Put(tmp, 117); Put(tmp, 101)
-    ELSE Put(tmp, 102); Put(tmp, 97); Put(tmp, 108); Put(tmp, 115); Put(tmp, 101) END;
+    IF value THEN text := "true" ELSE text := "false" END; Literal(tmp, data, text);
     IF tmp.failed THEN status := TooLarge ELSE e := tmp END
   END
-RETURN status END Bool;
+RETURN status END BoolCore;
 
-PROCEDURE Text*(VAR e: Event; key: ARRAY OF BYTE; keyPart: Bytes.Range;
+(* Validate and append a quoted text field. *)
+PROCEDURE TextCore(VAR e: State; VAR data: ARRAY OF BYTE; VAR fields: ARRAY OF Field; key: ARRAY OF BYTE; keyPart: Bytes.Range;
                 value: ARRAY OF BYTE; valuePart: Bytes.Range): INTEGER;
-VAR tmp: Event; status, at: INTEGER;
+VAR tmp: State; status, at: INTEGER;
 BEGIN
-  tmp := e; status := StartField(tmp, key, keyPart);
+  tmp := e; status := StartField(tmp, data, fields, key, keyPart);
   IF status = Ok THEN
     IF ~Bytes.ValidRange(LEN(value), valuePart.start, valuePart.count) THEN status := InvalidRange
     ELSIF UTF8.Validate(value, valuePart, at) # UTF8.Ok THEN status := BadUTF8
     ELSE
-      Quoted(tmp, value, valuePart);
+      Quoted(tmp, data, value, valuePart);
       IF tmp.failed THEN status := TooLarge ELSE e := tmp END
     END
   END
-RETURN status END Text;
+RETURN status END TextCore;
 
-PROCEDURE Redacted*(VAR e: Event; key: ARRAY OF BYTE; part: Bytes.Range): INTEGER;
-VAR tmp: Event; status: INTEGER;
+(* Append the fixed redaction marker. LIMITS.md#literal-scratch *)
+PROCEDURE RedactedCore(VAR e: State; VAR data: ARRAY OF BYTE; VAR fields: ARRAY OF Field; key: ARRAY OF BYTE; part: Bytes.Range): INTEGER;
+VAR tmp: State; status: INTEGER; text: ARRAY 11 OF CHAR;
 BEGIN
-  tmp := e; status := StartField(tmp, key, part);
+  tmp := e; status := StartField(tmp, data, fields, key, part);
   IF status = Ok THEN
-    Put(tmp, 34); Put(tmp, 91); Put(tmp, 82); Put(tmp, 69); Put(tmp, 68); Put(tmp, 65);
-    Put(tmp, 67); Put(tmp, 84); Put(tmp, 69); Put(tmp, 68); Put(tmp, 93); Put(tmp, 34);
+    Put(tmp, data, 34); text := "[REDACTED]"; Literal(tmp, data, text); Put(tmp, data, 34);
     IF tmp.failed THEN status := TooLarge ELSE e := tmp END
   END
-RETURN status END Redacted;
+RETURN status END RedactedCore;
 
-PROCEDURE At*(VAR e: Event; unixNanos: INTEGER): INTEGER;
-VAR tmp: Event; status: INTEGER;
+(* Append the optional timestamp. LIMITS.md#literal-scratch *)
+PROCEDURE AtCore(VAR e: State; VAR data: ARRAY OF BYTE; VAR fields: ARRAY OF Field; unixNanos: INTEGER): INTEGER;
+VAR tmp: State; status: INTEGER; text: ARRAY 10 OF CHAR;
 BEGIN
   tmp := e;
   IF ~tmp.active THEN status := InvalidState
   ELSIF tmp.hasTime THEN status := Duplicate
   ELSE
-    Put(tmp, 32); Put(tmp, 117); Put(tmp, 110); Put(tmp, 105); Put(tmp, 120); Put(tmp, 95); Put(tmp, 110); Put(tmp, 115); Put(tmp, 61);
-    Number(tmp, unixNanos);
+    text := " unix_ns="; Literal(tmp, data, text);
+    Number(tmp, data, unixNanos);
     IF tmp.failed THEN status := TooLarge ELSE tmp.hasTime := TRUE; e := tmp; status := Ok END
   END
-RETURN status END At;
+RETURN status END AtCore;
 
-PROCEDURE Encode*(e: Event; VAR dst: ARRAY OF BYTE; VAR used: INTEGER): INTEGER;
+(* Copy an event and line terminator after checking capacity. *)
+PROCEDURE EncodeCore(e: State; data: ARRAY OF BYTE; VAR dst: ARRAY OF BYTE; VAR used: INTEGER): INTEGER;
 VAR i, status: INTEGER;
 BEGIN
   IF ~e.active THEN status := InvalidState
   ELSIF (used < 0) OR (used > LEN(dst)) THEN status := InvalidRange
   ELSIF (e.used >= LEN(dst)-used) THEN status := NoSpace
   ELSE
-    FOR i := 0 TO e.used-1 DO dst[used+i] := e.data[i] END;
+    FOR i := 0 TO e.used-1 DO dst[used+i] := data[i] END;
     dst[used+e.used] := 10; INC(used, e.used+1); status := Ok
   END
-RETURN status END Encode;
+RETURN status END EncodeCore;
+
+(* Check array lengths before any state or backing access. *)
+PROCEDURE Matches(e: State; data: ARRAY OF BYTE; fields: ARRAY OF Field): BOOLEAN;
+RETURN (LEN(data) = e.dataSize) & (LEN(fields) = e.fieldSize) END Matches;
+
+(** Begin with caller-selected byte and field capacities. Failure leaves all arguments unchanged. *)
+PROCEDURE BeginWith*(VAR e: State; VAR data: ARRAY OF BYTE; VAR fields: ARRAY OF Field;
+                     level: INTEGER; name: ARRAY OF BYTE; part: Bytes.Range): INTEGER;
+VAR trial: State; status: INTEGER;
+BEGIN
+  trial := e; trial.dry := TRUE;
+  status := BeginCore(trial, data, fields, level, name, part, LEN(fields), LEN(data), 0);
+  IF status = Ok THEN e.dry := FALSE; status := BeginCore(e, data, fields, level, name, part, LEN(fields), LEN(data), 0) END
+RETURN status END BeginWith;
+
+(** Begin a legacy event with explicit budgets within its compatibility limits. *)
+PROCEDURE Begin*(VAR e: Event; level: INTEGER; name: ARRAY OF BYTE; part: Bytes.Range; maxFields, maxBytes: INTEGER): INTEGER;
+VAR trial: State; status: INTEGER;
+BEGIN
+  IF (maxFields < 0) OR (maxFields > MaxFields) OR (maxBytes < 1) OR (maxBytes > MaxBytes) THEN status := InvalidRange
+  ELSE
+    trial := e.state; trial.dry := TRUE;
+    status := BeginCore(trial, e.data, e.fields, level, name, part, maxFields, maxBytes, MaxKey);
+    IF status = Ok THEN e.state.dry := FALSE; status := BeginCore(e.state, e.data, e.fields, level, name, part, maxFields, maxBytes, MaxKey) END
+  END
+RETURN status END Begin;
+
+(** Append int data atomically using caller-owned storage. *)
+PROCEDURE IntWith*(VAR e: State; VAR data: ARRAY OF BYTE; VAR fields: ARRAY OF Field; key: ARRAY OF BYTE; part: Bytes.Range; value: INTEGER): INTEGER;
+VAR trial: State; status: INTEGER;
+BEGIN
+  IF ~e.active THEN status := InvalidState
+  ELSIF ~Matches(e, data, fields) THEN status := InvalidRange
+  ELSE
+    trial := e; trial.dry := TRUE; status := IntCore(trial, data, fields, key, part, value);
+    IF status = Ok THEN status := IntCore(e, data, fields, key, part, value) END
+  END
+RETURN status END IntWith;
+
+(** Append int data to a compatibility event atomically. *)
+PROCEDURE Int*(VAR e: Event; key: ARRAY OF BYTE; part: Bytes.Range; value: INTEGER): INTEGER;
+RETURN IntWith(e.state, e.data, e.fields, key, part, value) END Int;
+
+(** Append bool data atomically using caller-owned storage. *)
+PROCEDURE BoolWith*(VAR e: State; VAR data: ARRAY OF BYTE; VAR fields: ARRAY OF Field; key: ARRAY OF BYTE; part: Bytes.Range; value: BOOLEAN): INTEGER;
+VAR trial: State; status: INTEGER;
+BEGIN
+  IF ~e.active THEN status := InvalidState
+  ELSIF ~Matches(e, data, fields) THEN status := InvalidRange
+  ELSE
+    trial := e; trial.dry := TRUE; status := BoolCore(trial, data, fields, key, part, value);
+    IF status = Ok THEN status := BoolCore(e, data, fields, key, part, value) END
+  END
+RETURN status END BoolWith;
+
+(** Append bool data to a compatibility event atomically. *)
+PROCEDURE Bool*(VAR e: Event; key: ARRAY OF BYTE; part: Bytes.Range; value: BOOLEAN): INTEGER;
+RETURN BoolWith(e.state, e.data, e.fields, key, part, value) END Bool;
+
+(** Append text data atomically using caller-owned storage. *)
+PROCEDURE TextWith*(VAR e: State; VAR data: ARRAY OF BYTE; VAR fields: ARRAY OF Field; key: ARRAY OF BYTE; keyPart: Bytes.Range; value: ARRAY OF BYTE; valuePart: Bytes.Range): INTEGER;
+VAR trial: State; status: INTEGER;
+BEGIN
+  IF ~e.active THEN status := InvalidState
+  ELSIF ~Matches(e, data, fields) THEN status := InvalidRange
+  ELSE
+    trial := e; trial.dry := TRUE; status := TextCore(trial, data, fields, key, keyPart, value, valuePart);
+    IF status = Ok THEN status := TextCore(e, data, fields, key, keyPart, value, valuePart) END
+  END
+RETURN status END TextWith;
+
+(** Append text data to a compatibility event atomically. *)
+PROCEDURE Text*(VAR e: Event; key: ARRAY OF BYTE; keyPart: Bytes.Range; value: ARRAY OF BYTE; valuePart: Bytes.Range): INTEGER;
+RETURN TextWith(e.state, e.data, e.fields, key, keyPart, value, valuePart) END Text;
+
+(** Append redacted data atomically using caller-owned storage. *)
+PROCEDURE RedactedWith*(VAR e: State; VAR data: ARRAY OF BYTE; VAR fields: ARRAY OF Field; key: ARRAY OF BYTE; part: Bytes.Range): INTEGER;
+VAR trial: State; status: INTEGER;
+BEGIN
+  IF ~e.active THEN status := InvalidState
+  ELSIF ~Matches(e, data, fields) THEN status := InvalidRange
+  ELSE
+    trial := e; trial.dry := TRUE; status := RedactedCore(trial, data, fields, key, part);
+    IF status = Ok THEN status := RedactedCore(e, data, fields, key, part) END
+  END
+RETURN status END RedactedWith;
+
+(** Append redacted data to a compatibility event atomically. *)
+PROCEDURE Redacted*(VAR e: Event; key: ARRAY OF BYTE; part: Bytes.Range): INTEGER;
+RETURN RedactedWith(e.state, e.data, e.fields, key, part) END Redacted;
+
+(** Append at data atomically using caller-owned storage. *)
+PROCEDURE AtWith*(VAR e: State; VAR data: ARRAY OF BYTE; VAR fields: ARRAY OF Field; unixNanos: INTEGER): INTEGER;
+VAR trial: State; status: INTEGER;
+BEGIN
+  IF ~e.active THEN status := InvalidState
+  ELSIF ~Matches(e, data, fields) THEN status := InvalidRange
+  ELSE
+    trial := e; trial.dry := TRUE; status := AtCore(trial, data, fields, unixNanos);
+    IF status = Ok THEN status := AtCore(e, data, fields, unixNanos) END
+  END
+RETURN status END AtWith;
+
+(** Append at data to a compatibility event atomically. *)
+PROCEDURE At*(VAR e: Event; unixNanos: INTEGER): INTEGER;
+RETURN AtWith(e.state, e.data, e.fields, unixNanos) END At;
+
+(** Encode the complete event plus LF, preserving the destination on failure. *)
+PROCEDURE EncodeWith*(e: State; data: ARRAY OF BYTE; fields: ARRAY OF Field; VAR dst: ARRAY OF BYTE; VAR used: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF ~e.active THEN status := InvalidState
+  ELSIF ~Matches(e, data, fields) THEN status := InvalidRange ELSE status := EncodeCore(e, data, dst, used) END
+RETURN status END EncodeWith;
+
+(** Encode a complete compatibility event plus LF. *)
+PROCEDURE Encode*(e: Event; VAR dst: ARRAY OF BYTE; VAR used: INTEGER): INTEGER;
+RETURN EncodeCore(e.state, e.data, dst, used) END Encode;
 END Log.
